@@ -34,3 +34,4 @@ It reads files and never runs them. It is not an antivirus.
 
 - Python files are read by structure; other files are searched for known names.
 - No finding does not prove a file is safe.
+# Harvest
