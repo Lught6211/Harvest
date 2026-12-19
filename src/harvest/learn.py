@@ -19,6 +19,7 @@ import time
 from pathlib import Path
 
 from harvest import rules as rule_engine
+from harvest import yara
 from harvest.detectors.malware import add_fingerprints, add_imphash
 from harvest.detectors.util import Strings
 from harvest.rules import HOME, ID_FORMAT, check_rule_dict
@@ -78,11 +79,30 @@ def read_limited(path):
     return path.read_bytes()
 
 
-def mark_malware(path):
+MAX_MARKED_LINES = 20_000
+
+
+def load_marks():
+    """sha256 -> "all" or the list of line numbers the person marked. Anything unreadable counts as no marks."""
+    try:
+        with (LEARNED.parent / "marks.json").open("rb") as file:
+            data = json.loads(file.read(5_000_000))
+    except (OSError, ValueError):
+        return {}
+    ok = lambda v: v == "all" or (isinstance(v, list) and all(type(i) is int for i in v))
+    return {k: v for k, v in data.items() if isinstance(k, str) and ok(v)} if isinstance(data, dict) else {}
+
+
+def mark_malware(path, lines=None):
     """The user confirmed this file is malware: remember its fingerprints and its features.
+    `lines` are the line numbers they picked as the malware part; none means the whole file.
     Returns (sha256 added, imphash added)."""
     data = read_limited(path)
     report = analyze(path, data)
+    marks = load_marks()
+    marks[report.sha256] = sorted({int(n) for n in lines})[:MAX_MARKED_LINES] if lines else "all"
+    LEARNED.parent.mkdir(parents=True, exist_ok=True)
+    (LEARNED.parent / "marks.json").write_text(json.dumps(marks), encoding="utf-8")
     added = add_fingerprints(report.sha256) == 1
     imphash = False
     if report.imphash:
@@ -231,6 +251,41 @@ def validate(item, benign=None, timeout=120):
     return result["problems"], result["benign_checked"]
 
 
+def import_yara(source, benign=None, folder=None):
+    """Read YARA rules from a file or folder and keep the ones this reader understands and that stay quiet on
+    ordinary files. Returns (kept, skipped, noisy): skipped is [(rule, why)], noisy is [rule names]."""
+    folder, source = Path(folder) if folder else yara.FOLDER, Path(source)
+    files = [source] if source.is_file() else sorted(p for p in source.rglob("*") if p.suffix.lower() in (".yar", ".yara"))[:500]
+    if not files:
+        raise LearnError("No .yar or .yara files found there")
+    ordinary = []
+    for path in default_benign(40) if benign is None else benign:
+        try:
+            ordinary.append(Path(path).read_bytes()[:2_000_000])
+        except OSError:
+            pass
+    kept, skipped, noisy = 0, [], []
+    for path in files:
+        try:
+            rules, bad, _ = yara.parse(yara.read_rule_file(path))
+        except (OSError, ValueError) as error:
+            skipped.append((path.name, str(error)))
+            continue
+        skipped += bad
+        good = []
+        for r in rules:
+            if any(yara.matches(r, data) for data in ordinary):
+                noisy.append(r.name)
+            else:
+                good.append(r)
+        if good:
+            folder.mkdir(parents=True, exist_ok=True)
+            name = "imported_" + re.sub(r"[^A-Za-z0-9_-]", "_", path.stem)[:40] + ".yar"
+            (folder / name).write_text("\n\n".join(r.source for r in good) + "\n", encoding="utf-8")
+            kept += len(good)
+    return kept, skipped, noisy
+
+
 def existing_ids():
     ids = {r.id for r in rule_engine.load_approved()[0]}
     ids |= {p.stem for p in PENDING.glob("*.json")} if PENDING.is_dir() else set()
@@ -298,6 +353,8 @@ def main(argv=None, opener=None):
     propose.add_argument("--model", default=DEFAULT_MODEL)
     reply = commands.add_parser("import-reply", help="test rules from an AI answer you saved to a file")
     reply.add_argument("file")
+    yara_import = commands.add_parser("import-yara", help="use rules from a YARA rule file or folder (checked against ordinary files first)")
+    yara_import.add_argument("path")
     commands.add_parser("list", help="show pending rules")
     approving = commands.add_parser("approve", help="turn a pending rule on")
     approving.add_argument("id")
@@ -326,6 +383,17 @@ def main(argv=None, opener=None):
             items = parse_rules(ask(prompt, key, args.model, opener))
         elif args.command == "import-reply":
             items = parse_rules(Path(args.file).read_text(encoding="utf-8", errors="replace"))
+        elif args.command == "import-yara":
+            kept, skipped, noisy = import_yara(args.path)
+            print(f"Kept {kept:,} rules. Skipped {len(skipped):,} (unsupported features). Dropped {len(noisy):,} that matched ordinary files.")
+            for name, why in skipped[:10]:
+                print(f"  skipped {name}: {why}")
+            if len(skipped) > 10:
+                print(f"  ... and {len(skipped) - 10:,} more")
+            for name in noisy[:10]:
+                print(f"  noisy   {name}")
+            print(f"Rules are used from the next scan. Folder: {yara.FOLDER}")
+            return 0 if kept else 1
         elif args.command == "list":
             for path in sorted(PENDING.glob("*.json")) if PENDING.is_dir() else []:
                 item = json.loads(path.read_text(encoding="utf-8"))

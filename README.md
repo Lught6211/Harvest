@@ -88,12 +88,23 @@ jobs:
 
 To add a rule, add a `rule(...)` with a `hit` and a `miss` example in `rulebook.py` and run the tests.
 
+4. **YARA rules** (the common malware rule format; thousands are free online):
+
+        python -m harvest.learn import-yara rules.yar     # a file, or a folder of .yar / .yara files
+
+   Harvest reads the rules itself and runs nothing. It understands text, hex and regex strings, `nocase`, `wide`,
+   `ascii`, `fullword`, `and / or / not`, `filesize`, `uint16(0)`-style checks, `N of`, `any of`, `all of`, `#count`,
+   `at` and `in`. Rules that need more (modules such as `pe`, `xor` / `base64` strings, `for` loops, private or global
+   rules, regexes that could run slowly) are skipped and listed. Rules that match ordinary system files are dropped.
+   A YARA match is reported as *suspicious* with a hand-set weight (the rule's `score`, kept between 15 and 60).
+   Only use rule files you trust: they are matched, never run, but a badly written rule can still raise false alarms.
+
 ## Limits
 
 - Weights behind the risk score are hand-set estimates, not measured on a large set of real files.
   Use the number to decide what to look at first, not as proof.
 - Not checked: .NET code (only names are read), macro code inside Office files (only its presence), multi-byte XOR keys,
-  7z, rar and tar archives, certificate validity, delay-load imports. Languages other than Python get text rules only.
+  7z, rar and tar archives, certificate validity, delay-load imports. Languages other than Python get text rules only. YARA support is a subset (see above).
 - No dependency or CVE database: it does not know which library versions are vulnerable.
 - Files over 20 MB (2 MB for Python) are skipped and listed as skipped.
 - The window was written without a screen to test on; the logic is tested, the look is not.

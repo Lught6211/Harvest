@@ -228,6 +228,36 @@ class Window(unittest.TestCase):
         pump(self.app)
         self.assertTrue(self.app.status.get().startswith("Remembered."))
 
+    def test_marking_keeps_the_file_list(self):
+        self.open(self.root)
+        before = [values[0] for values, _tags in self.app.file_table.rows.values()]
+        self.app.pick_file(None)
+        with mock.patch.object(self.module.messagebox, "askyesno", lambda *a: True, create=True), \
+                mock.patch.object(self.module.learn, "mark_malware", return_value=(True, False)):
+            self.app.mark()
+            pump(self.app)
+        self.assertEqual([values[0] for values, _tags in self.app.file_table.rows.values()], before)
+        self.assertEqual([Path(r.path).name for r in self.app.reports], ["evil.ps1", "weak.py"])
+        self.assertEqual(Path(self.app.current.path).name, "evil.ps1")
+        self.assertTrue(self.app.status.get().startswith("Remembered."))
+
+    def test_marking_passes_the_selected_lines_only(self):
+        self.open(self.root / "evil.ps1")
+        rows = list(self.app.rows)
+        self.app.table.picked = tuple(rows[:1])
+        line = self.app.rows[rows[0]].line
+        with mock.patch.object(self.module.messagebox, "askyesno", lambda *a: True, create=True), \
+                mock.patch.object(self.module.learn, "mark_malware", return_value=(True, False)) as mark:
+            self.app.mark()
+            pump(self.app)
+        self.assertEqual(mark.call_args[0][1], [line])
+        with mock.patch.object(self.module.messagebox, "askyesno", lambda *a: True, create=True), \
+                mock.patch.object(self.module.learn, "mark_malware", return_value=(True, False)) as mark:
+            self.app.table.picked = ()
+            self.app.mark()
+            pump(self.app)
+        self.assertEqual(mark.call_args[0][1], [])
+
     def test_marking_needs_a_scanned_file(self):
         self.app.mark()
         self.assertEqual(self.app.status.get(), "Open a file first.")

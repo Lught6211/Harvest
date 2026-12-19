@@ -223,7 +223,7 @@ class App:
         self.note = dark_text(advice_box, width=48, height=5, wrap="word", font=("Segoe UI", 11))
         self.note.configure(background=PANEL)
         self.note.pack(fill="both", expand=True)
-        self.table = ttk.Treeview(bottom, columns=("line", "level", "finding"), show="headings", height=5)
+        self.table = ttk.Treeview(bottom, columns=("line", "level", "finding"), show="headings", height=5, selectmode="extended")
         for column, width in (("line", 60), ("level", 130), ("finding", 420)):
             self.table.heading(column, text=column, anchor="w")
             self.table.column(column, width=width, stretch=column == "finding")
@@ -295,6 +295,9 @@ class App:
                     self.add_report(payload)
                 elif kind == "error":
                     self.failure = payload
+                elif kind == "rescanned":
+                    done = True
+                    self.replace_report(*payload)
                 else:
                     done = True
                     self.finish(payload)
@@ -366,7 +369,7 @@ class App:
             self.update_tally([])
             self.update_meter(0)
             return
-        self.paint_code(report.code, report.findings)
+        self.paint_code(report.code, report.findings, view.marked_lines(report, learn.load_marks()))
         self.fill_table(report.findings)
         self.update_tally(report.findings)
         self.update_meter(report.score, report.error)
@@ -379,8 +382,8 @@ class App:
         self.accent.configure(background=view.COLOURS[first[0].label] if first else MUTED)
         fill(self.note, view.fix_text(first[0]) if first else ("" if report.error else "No action found. This does not prove the file is safe."))
 
-    def paint_code(self, code, findings):
-        marks = view.line_marks(findings)
+    def paint_code(self, code, findings, marked=frozenset()):
+        marks = view.line_marks(findings, marked)
         lines = code.split("\n") if code else []
         self.code.configure(state="normal")
         self.code.delete("1.0", "end")
@@ -469,15 +472,48 @@ class App:
         path = self.scanned_file()
         if not path:
             return
-        if not messagebox.askyesno("Mark as malware", "Are you sure this file is malware?\n\nHarvest will remember its fingerprint, "
+        lines = sorted({self.rows[row].line for row in self.table.selection() if row in self.rows})
+        what = (f"the {len(lines)} selected line(s) as the malware part. The file is still marked as malware.\n\n" if lines
+                else "the whole file.\n\nTip: select lines in the findings table first to mark only those.\n\n")
+        if not messagebox.askyesno("Mark as malware", f"Mark {what}Harvest will remember the file's fingerprint, "
                                    "the fingerprint of its imports (its family), and facts about it (not the file)."):
             return
         try:
-            added, family = learn.mark_malware(path)
+            added, family = learn.mark_malware(path, lines)
         except (OSError, learn.LearnError) as error:
             self.status.set(f"Could not save: {error if isinstance(error, learn.LearnError) else type(error).__name__}")
             return
-        self.open_paths([path], after=("Remembered." if added else "Already remembered.") + (" Family fingerprint saved too." if family else ""))
+        self.rescan(path, ("Remembered." if added else "Already remembered.") + (" Family fingerprint saved too." if family else ""))
+
+    def rescan(self, path, message):
+        """Check one file again and replace its result in place, so the file list stays."""
+        generation = self.generation
+
+        def work():
+            try:
+                report = read_file(path)
+                report.code = view.prepare(report.code)
+                self.results.put((generation, "rescanned", (report, message)))
+            except Exception as error:
+                self.results.put((generation, "error", f"{type(error).__name__}: {error}"))
+        self.status.set("Checking again...")
+        threading.Thread(target=work, daemon=True).start()
+        if not self.polling:
+            self.polling = True
+            self.root.after(60, self.poll)
+
+    def replace_report(self, report, message):
+        was_current = self.current is not None and self.current.path == report.path
+        self.reports = [report if r.path == report.path else r for r in self.reports] or [report]
+        for row, old in self.files.items():
+            if old.path == report.path:
+                worst = view.worst_label(report)
+                self.file_table.item(row, values=(view.file_label(report.path, self.root_path), report.score or ""),
+                                     tags=(view.slug(worst),) if worst else ())
+                self.files[row] = report
+        self.banner = message
+        if was_current or self.current is None:
+            self.show(report)
 
     def import_list(self):
         path = filedialog.askopenfilename(title="Choose a list of SHA-256 fingerprints",

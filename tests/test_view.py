@@ -41,6 +41,31 @@ class Ordering(unittest.TestCase):
         self.assertEqual(view.tally(found)["QUANTUM RISK"], 1)
 
 
+class MarkedLines(unittest.TestCase):
+    def known(self, code="a\nb\nc"):
+        r = Report("x.txt", sha256="ab" * 32)
+        r.code = code
+        r.findings = [Finding(1, "KNOWN MALWARE", "known", "known.sha256"), Finding(2, "SUSPICIOUS", "s", "malware.x")]
+        return r
+
+    def test_known_file_is_marked_whole_unless_lines_were_picked(self):
+        r = self.known()
+        self.assertEqual(view.marked_lines(r, {}), {1, 2, 3})
+        self.assertEqual(view.marked_lines(r, {r.sha256: "all"}), {1, 2, 3})
+        self.assertEqual(view.marked_lines(r, {r.sha256: [3]}), {3})
+
+    def test_a_file_that_is_not_known_marks_nothing(self):
+        r = self.known()
+        r.findings = r.findings[1:]
+        self.assertEqual(view.marked_lines(r, {r.sha256: "all"}), frozenset())
+
+    def test_marked_lines_win_over_other_levels(self):
+        r = self.known()
+        marks = view.line_marks(r.findings, view.marked_lines(r, {}))
+        self.assertEqual(marks, {1: "KNOWN MALWARE", 2: "KNOWN MALWARE", 3: "KNOWN MALWARE"})
+        self.assertEqual(view.line_marks(r.findings, {3}), {1: "KNOWN MALWARE", 2: "SUSPICIOUS", 3: "KNOWN MALWARE"})
+
+
 class Text(unittest.TestCase):
     def test_hidden_characters_become_visible(self):
         shown = view.prepare("if (a\u202e) {\x00\ttab \u200bzero\U0001F600\n}")

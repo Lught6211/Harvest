@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from harvest import rules as rule_engine
+from harvest import yara
 from harvest.detectors import certs, deobfuscate
 from harvest.detectors import pe as pe_reader
 from harvest.detectors.crypto import find_crypto
@@ -41,6 +42,8 @@ class Context:
 
     def __init__(self):
         self.custom, self.notes = rule_engine.load_approved()
+        self.yara, yara_notes = yara.load()
+        self.notes += yara_notes
         self.hidden_left = MAX_HIDDEN_PIECES
         self.archive_bytes = 0
 
@@ -270,6 +273,7 @@ def analyze(path, data, depth=0, ctx=None):
         report.imphash, imports = parsed.imphash, len(parsed.names)
     hits += [f._replace(line=1) for f in check_identity(data, report.sha256, report.imphash, imports)]
     hits += [f._replace(line=1) for f in check_name(path, kind)]
+    hits += yara.run(ctx.yara, data)
     report.code = code
     report.findings = finish(hits, code)
     report.notes += notes

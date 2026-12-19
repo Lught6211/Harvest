@@ -81,6 +81,19 @@ class Marking(Workspace):
         self.assertNotIn("pw123", saved)
         self.assertNotIn("hunter2", saved)
 
+    def test_marked_lines_are_remembered_and_bad_marks_file_is_ignored(self):
+        sample = self.root / "bad.txt"
+        sample.write_text("one\ntwo\nthree\n")
+        learn.mark_malware(sample, [3, 1, 3])
+        sha = analyze(sample, sample.read_bytes()).sha256
+        self.assertEqual(learn.load_marks(), {sha: [1, 3]})
+        learn.mark_malware(sample)
+        self.assertEqual(learn.load_marks(), {sha: "all"})
+        (learn.LEARNED.parent / "marks.json").write_text('{"a": [1, "x"], "b": 5, "c": "all"}')
+        self.assertEqual(learn.load_marks(), {"c": "all"})
+        (learn.LEARNED.parent / "marks.json").write_text("not json")
+        self.assertEqual(learn.load_marks(), {})
+
     def test_files_the_scanner_would_refuse_are_not_read_for_learning(self):
         with mock.patch.object(learn, "size_limit", lambda path: 10):
             with self.assertRaises(learn.LearnError):

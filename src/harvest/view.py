@@ -55,9 +55,20 @@ def visible_findings(findings, hidden):
     return [f for f in sort_findings(findings) if f.label not in hidden]
 
 
-def line_marks(findings):
-    """line -> most urgent level on that line."""
-    marks = {}
+def marked_lines(report, marks):
+    """Lines to show as known malware. A file that matches a known fingerprint is marked whole,
+    unless the person picked particular lines when they marked it."""
+    if not any(f.rule == "known.sha256" for f in report.findings):
+        return frozenset()
+    picked = marks.get(report.sha256)
+    if isinstance(picked, list):
+        return frozenset(picked)
+    return frozenset(range(1, report.code.count("\n") + 2))
+
+
+def line_marks(findings, marked=frozenset()):
+    """line -> most urgent level on that line. Lines the person marked as malware always show as known malware."""
+    marks = {line: "KNOWN MALWARE" for line in marked}
     for f in sort_findings(findings):
         marks.setdefault(f.line, f.label)
     return marks
