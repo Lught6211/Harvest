@@ -4,17 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "harvest"
-version = "0.2.0"
-description = "Finds weak and quantum-risk cryptography, with basic malware checks"
+version = "0.3.0"
+license = "MIT"
+license-files = ["LICENSE"]
+description = "Finds weak and quantum-vulnerable cryptography, insecure code and malware in files. Reads files, never runs them."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["tkinterdnd2"]
+dependencies = []  # the scanner uses only the standard library
 
 [project.optional-dependencies]
-dev = ["pyinstaller"]
+window = ["tkinterdnd2"]  # drag and drop in the window
+dev = ["pyinstaller", "tkinterdnd2"]
 
 [project.scripts]
-harvest = "harvest.scanner:cli"
+harvest = "harvest.cli:main"
+harvest-learn = "harvest.learn:main"
+
+[project.gui-scripts]
+harvest-window = "harvest.app:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

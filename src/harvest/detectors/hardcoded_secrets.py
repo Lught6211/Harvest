@@ -1,7 +1,9 @@
 """Finds passwords and keys written into a parsed Python file."""
 import ast
 
-SECRET_ENDINGS = ("password", "secret", "secret_key", "api_key", "token")
+SECRET_ENDINGS = ("password", "passwd", "pwd", "secret", "secret_key", "api_key", "apikey", "token",
+                  "access_key", "private_key")
+SECRET = ("WEAK NOW", "Secret written into the code; load it from the environment instead", "py.secret", ("CWE-798",))
 
 
 def name_of(target):
@@ -41,4 +43,4 @@ def find_secrets(tree):
                     and isinstance(value.value, (str, bytes))
                     and value.value):
                 lines.add(value.lineno)
-    return [(line, "WEAK NOW", "Secret written into the code") for line in lines]
+    return [(line, *SECRET) for line in lines]

@@ -1,65 +1,63 @@
-"""Desktop window for the scanner. Reads the file; never runs it."""
-import hashlib
+"""Desktop window. It reads files and never runs them. It never uses the network."""
+import queue
 import sys
+import threading
 import tkinter as tk
+import traceback
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
+from harvest import learn, report as exports, view
 from harvest.detectors.malware import add_fingerprints
-from harvest.scanner import read_file, recommend
+from harvest.model import LEVELS, verdict
+from harvest.scanner import read_file, status_line, walk
 
 try:  # optional, only needed for drag and drop: pip install tkinterdnd2
     from tkinterdnd2 import DND_FILES, TkinterDnD
-except ImportError:
+except Exception:  # missing, or broken on this Python: drag and drop is optional
     TkinterDnD = None
 
 BACK, PANEL, TEXT, MUTED, RULE = "#101113", "#222327", "#d6d6d2", "#8b8b86", "#2a2b2f"
-# most urgent first: label -> (colour, name on screen)
-LEVELS = {"KNOWN MALWARE": ("#c066d9", "known malware"), "SUSPICIOUS": ("#ff9f43", "suspicious"),
-          "WEAK NOW": ("#f2555a", "weak now"), "QUANTUM RISK": ("#f4c542", "quantum risk"),
-          "STRONG": ("#3ecf8e", "good")}
 MONO = "Consolas"
-# dark tint of each colour, for the background of a flagged line
-TINTS = {"KNOWN MALWARE": "#35193b", "SUSPICIOUS": "#3d2a10", "WEAK NOW": "#3d1a1e",
-         "QUANTUM RISK": "#37300f", "STRONG": "#123524"}
+MAX_LIST_BYTES = 50_000_000  # a list of fingerprints is never this big
 
 GUIDE = """HOW TO USE
 
-1. Click "Open file", or drop a file on this window.
-2. Read the findings at the bottom. The suggested fix is in the box beside them.
-3. Click a finding to jump to its line.
+1. Drop a file or a whole folder on this window, or use Open file / Open folder.
+2. The big number is the malware risk, 0 to 100. The coloured lines are what was found.
+3. Click a finding to jump to its line. The suggested fix is in the box beside the list.
+4. Click a coloured count (weak now, quantum risk ...) to hide or show that level.
+
+WHAT THE LEVELS MEAN
+known malware  Matches a fingerprint you or a list taught it. Do not open the file.
+suspicious     Behaves like malware, or is built like it. Check it before you trust it.
+weak now       Broken or unsafe today. Fix this.
+quantum risk   Safe today, but a future quantum computer breaks it. Plan to replace it.
+good           Considered safe today. For quantum risk, "good" includes ML-KEM / ML-DSA.
+
+THE RISK NUMBER
+It adds up independent warning signs. Several weak signs together raise it.
+Under 25: low. 25 to 49: worth a close look. 50 to 74: high. 75 and up: likely malicious.
+The weights are hand-set estimates. Use the number to decide what to look at first, not as proof.
 
 TEACHING IT NEW MALWARE
-"Mark as malware": remembers the open file. Use only when you are sure.
+"Mark as malware": remembers the open file (its fingerprint, and the family fingerprint of its
+imports). It also saves facts about the file (not the file) in the learned folder, for new rules.
 "Import fingerprints": adds SHA-256 values from a text or CSV list.
 To undo, delete the line in bad_hashes.txt beside the app.
 
-LEVELS
-known malware  Do not open the file.
-suspicious     Check before you trust it.
-weak now       Fix this.
-quantum risk   Plan to replace it.
-good           Cryptography considered safe today. No action needed.
+OTHER BUTTONS
+Export: saves the result as JSON or SARIF (GitHub code scanning reads SARIF).
+Copy for AI: copies hashes, import names and a few short readable strings (passwords, tokens and URL logins
+are removed), not the file. Read it before you paste it into an AI chat.
 
-TEACHING IT NEW MALWARE
-"Mark as malware": remembers the open file. Use only when you are sure.
-"Import fingerprints": adds SHA-256 values from a text or CSV list.
-To undo, delete the line in bad_hashes.txt beside the app.
+WHAT IS CHECKED
+Python files: read by structure. Programs (.exe, .dll): sections, imports, entry point.
+Hidden programs inside other files (plain, XOR, base64, hex) and inside zip files are unpacked in memory.
+Other files: patterns only, so a match is a hint. Notes under the file name say what was NOT checked.
 
-COLOURS
-Purple  KNOWN MALWARE: do not open the file.
-Orange  SUSPICIOUS: check before you trust it.
-Red     WEAK NOW: fix this.
-Yellow  QUANTUM RISK: plan to replace it.
-Green   STRONG: good choice.
-
-HOW MUCH TO TRUST A RESULT
-.py files: the code structure is read.
-Other files: only known names are searched, so a match is just a hint.
-No findings does not prove a file is safe.
-
-The scanner reads files. It never runs them.
-It cannot decrypt anything.
+SAFETY
+Harvest reads files. It never runs them, never writes them to disk and never uses the network.
 It is not an antivirus. Keep your antivirus on."""
 
 
@@ -93,211 +91,450 @@ def fill(box, text):
     box.configure(state="disabled")
 
 
-def rule(parent):
-    tk.Frame(parent, background=RULE, height=1).pack(fill="x")
+def scrolled(tree):
+    """Put a scrollbar beside a table."""
+    bar = ttk.Scrollbar(tree.master, command=tree.yview)
+    tree.configure(yscrollcommand=bar.set)
+    bar.pack(side="right", fill="y")
+    tree.pack(side="left", fill="both", expand=True)
 
 
-def build(root):
-    root.title("Harvest")
-    root.geometry("1150x740")
-    root.minsize(900, 600)
-    dark_theme(root)
-    name_text = tk.StringVar(value="no file")
-    status = tk.StringVar(value="Open a file to check it.")
-    digest = tk.StringVar()
-    opened = []  # the file on screen
-    details = {}  # table row -> finding
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.reports = []          # every listed result of the current scan
+        self.current = None        # the report on screen
+        self.root_path = ""        # folder being scanned, for short names
+        self.hidden = set()        # levels switched off in the list
+        self.rows = {}             # findings table row -> Finding
+        self.files = {}            # file list row -> Report
+        self.results = queue.Queue()
+        self.generation = 0        # a newer scan makes older results stale
+        self.polling = False       # one loop reads the queue, however many scans were started
+        self.single = False        # one file was opened: show it even when clean
+        self.dropped = 0           # files with findings that did not fit in the list
+        self.banner = ""           # what to say about the whole scan
+        self.after_scan = ""       # message to add once the scan ends
+        self.failure = ""
+        root.report_callback_exception = self.report_error
+        self.build()
 
-    menu = ttk.Frame(root, padding=(4, 2))
-    menu.pack(fill="x")
-    ttk.Label(menu, text="Harvest", foreground=MUTED).pack(side="right", padx=10)
-    rule(root)
+    def report_error(self, kind, value, trace):
+        """Tk calls this when a button or event handler fails. A windowed .exe has no console, so show it in the window."""
+        traceback.print_exception(kind, value, trace)
+        self.status.set(f"Internal error: {kind.__name__}: {value}")
 
-    head = ttk.Frame(root, padding=(14, 10, 14, 6))
-    head.pack(fill="x")
-    ttk.Label(head, textvariable=name_text, font=(MONO, 14, "bold")).pack(side="left")
-    ttk.Label(head, textvariable=status, foreground=MUTED).pack(side="left", padx=14)
+    # ---------------------------------------------------------------- layout
+    def build(self):
+        root = self.root
+        root.title("Harvest")
+        root.geometry("1250x780")
+        root.minsize(980, 620)
+        dark_theme(root)
+        self.name_text = tk.StringVar(value="no file")
+        self.status = tk.StringVar(value="Drop a file or folder to check it.")
+        self.notes_text = tk.StringVar()
+        self.meter_text = tk.StringVar()
+        self.digest = tk.StringVar()
 
-    tally = ttk.Frame(root, padding=(14, 0, 14, 8))
-    tally.pack(fill="x")
-    counters = {}
-    for label, (colour, shown) in LEVELS.items():
-        tk.Label(tally, text="\u25a0", background=BACK, foreground=colour).pack(side="left")
-        counter = tk.Label(tally, text=f"{shown} 0", background=BACK, foreground=MUTED)
-        counter.pack(side="left", padx=(2, 22))
-        counters[label] = counter
+        menu = ttk.Frame(root, padding=(4, 2))
+        menu.pack(fill="x")
+        for text, command in (("Open file", self.choose_file), ("Open folder", self.choose_folder),
+                              ("Mark as malware", self.mark), ("Import fingerprints", self.import_list),
+                              ("Export", self.export), ("Copy for AI", self.copy_for_ai), ("Guide", self.guide)):
+            ttk.Button(menu, text=text, command=command, style="Menu.TButton").pack(side="left")
+        ttk.Label(menu, text="Harvest", foreground=MUTED).pack(side="right", padx=10)
+        tk.Frame(root, background=RULE, height=1).pack(fill="x")
 
-    strip = tk.Frame(root, background=RULE, height=3)  # share of each level
-    strip.pack(fill="x")
+        head = ttk.Frame(root, padding=(14, 10, 14, 0))
+        head.pack(fill="x")
+        left = ttk.Frame(head)
+        left.pack(side="left", fill="x", expand=True)
+        ttk.Label(left, textvariable=self.name_text, font=(MONO, 14, "bold")).pack(anchor="w")
+        ttk.Label(left, textvariable=self.status, foreground=MUTED).pack(anchor="w")
+        ttk.Label(left, textvariable=self.notes_text, foreground=MUTED, wraplength=760, justify="left").pack(anchor="w")
+        right = ttk.Frame(head)
+        right.pack(side="right")
+        self.meter_label = tk.Label(right, textvariable=self.meter_text, background=BACK, foreground=MUTED,
+                                    font=("Segoe UI", 12, "bold"), anchor="e")
+        self.meter_label.pack(anchor="e")
+        trough = tk.Frame(right, background=RULE, height=6, width=260)
+        trough.pack(anchor="e", pady=(4, 0))
+        self.meter_fill = tk.Frame(trough, background=MUTED)
+        self.meter_fill.place(relx=0, rely=0, relwidth=0, relheight=1)
 
-    foot = ttk.Frame(root, padding=(14, 3))
-    foot.pack(side="bottom", fill="x")
-    ttk.Label(foot, text="reads files, never runs them", foreground=MUTED).pack(side="left")
-    # an entry so the fingerprint can be selected and copied
-    tk.Entry(foot, textvariable=digest, width=74, state="readonly", readonlybackground=BACK,
-             foreground=MUTED, borderwidth=0, highlightthickness=0, justify="right",
-             font=(MONO, 9)).pack(side="right")
+        tally = ttk.Frame(root, padding=(14, 8, 14, 8))
+        tally.pack(fill="x")
+        self.counters = {}
+        for label in LEVELS:
+            tk.Label(tally, text="\u25a0", background=BACK, foreground=view.COLOURS[label]).pack(side="left")
+            counter = tk.Label(tally, text=f"{view.SHOWN[label]} 0", background=BACK, foreground=MUTED, cursor="hand2")
+            counter.pack(side="left", padx=(2, 22))
+            counter.bind("<Button-1>", lambda _event, level=label: self.toggle(level))
+            self.counters[label] = counter
+        self.strip = tk.Frame(root, background=RULE, height=3)  # share of each level
+        self.strip.pack(fill="x")
 
-    panes = ttk.PanedWindow(root, orient="vertical")
-    panes.pack(fill="both", expand=True)
-    source = ttk.Frame(panes)
-    bottom = ttk.Frame(panes)
-    panes.add(source, weight=3)
-    panes.add(bottom, weight=2)
+        foot = ttk.Frame(root, padding=(14, 3))
+        foot.pack(side="bottom", fill="x")
+        ttk.Label(foot, text="reads files, never runs them, never uses the network", foreground=MUTED).pack(side="left")
+        # an entry so the fingerprint can be selected and copied
+        tk.Entry(foot, textvariable=self.digest, width=74, state="readonly", readonlybackground=BACK,
+                 foreground=MUTED, borderwidth=0, highlightthickness=0, justify="right",
+                 font=(MONO, 9)).pack(side="right")
 
-    view = dark_text(source, height=5, wrap="none", font=(MONO, 11))
-    down = ttk.Scrollbar(source, command=view.yview)
-    across = ttk.Scrollbar(source, orient="horizontal", command=view.xview)
-    view.configure(yscrollcommand=down.set, xscrollcommand=across.set)
-    down.pack(side="right", fill="y")
-    across.pack(side="bottom", fill="x")
-    view.pack(fill="both", expand=True)
-    view.tag_configure("current", relief="solid", borderwidth=1)
-    view.tag_configure("number", foreground="#66665f")
+        body = ttk.Frame(root)
+        body.pack(fill="both", expand=True)
+        self.sidebar = ttk.Frame(body, width=290)
+        self.sidebar.pack_propagate(False)
+        self.file_table = ttk.Treeview(self.sidebar, columns=("file", "risk"), show="headings", selectmode="browse")
+        self.file_table.heading("file", text="files with findings", anchor="w")
+        self.file_table.heading("risk", text="risk", anchor="w")
+        self.file_table.column("file", width=220, stretch=True)
+        self.file_table.column("risk", width=50, stretch=False)
+        scrolled(self.file_table)
+        self.file_table.bind("<<TreeviewSelect>>", self.pick_file)
+        self.main = ttk.Frame(body)
+        self.main.pack(side="right", fill="both", expand=True)
 
-    advice_box = tk.Frame(bottom, background=PANEL)
-    advice_box.pack(side="right", fill="y")
-    accent = tk.Frame(advice_box, background=MUTED, width=5)  # takes the colour of the finding
-    accent.pack(side="left", fill="y")
-    tk.Label(advice_box, text="SUGGESTED FIX", background=PANEL, foreground="#ffffff", anchor="w",
-             padx=8, pady=8, font=("Segoe UI", 12, "bold")).pack(fill="x")
-    note = dark_text(advice_box, width=44, height=5, wrap="word", font=("Segoe UI", 11))
-    note.configure(background=PANEL)
-    note.pack(fill="both", expand=True)
-    table = ttk.Treeview(bottom, columns=("line", "level", "finding"), show="headings", height=5)
-    for column, width in (("line", 60), ("level", 130), ("finding", 420)):
-        table.heading(column, text=column, anchor="w")
-        table.column(column, width=width, stretch=column == "finding")
-    table.pack(fill="both", expand=True)
+        panes = ttk.PanedWindow(self.main, orient="vertical")
+        panes.pack(fill="both", expand=True)
+        source = ttk.Frame(panes)
+        bottom = ttk.Frame(panes)
+        panes.add(source, weight=3)
+        panes.add(bottom, weight=2)
 
-    for label, (colour, _) in LEVELS.items():
-        view.tag_configure(label, foreground=colour)
-        table.tag_configure(label, foreground=colour)
-        view.tag_configure(f"tint {label}", background=TINTS[label])
-    view.tag_raise("current")
-    view.tag_raise("sel")
+        self.code = dark_text(source, height=5, wrap="none", font=(MONO, 11))
+        down = ttk.Scrollbar(source, command=self.code.yview)
+        across = ttk.Scrollbar(source, orient="horizontal", command=self.code.xview)
+        self.code.configure(yscrollcommand=down.set, xscrollcommand=across.set)
+        down.pack(side="right", fill="y")
+        across.pack(side="bottom", fill="x")
+        self.code.pack(fill="both", expand=True)
+        self.code.tag_configure("current", relief="solid", borderwidth=1)
+        self.code.tag_configure("number", foreground="#66665f")
 
-    hint = "Drop a file here, or click to choose one" if TkinterDnD else "Click to choose a file"
-    invite = tk.Label(source, text=hint, background=BACK, foreground=MUTED, cursor="hand2",
-                      font=("Segoe UI", 16))
-    invite.place(relx=0.5, rely=0.5, anchor="center")
+        advice_box = tk.Frame(bottom, background=PANEL)
+        advice_box.pack(side="right", fill="y")
+        self.accent = tk.Frame(advice_box, background=MUTED, width=5)  # takes the colour of the finding
+        self.accent.pack(side="left", fill="y")
+        tk.Label(advice_box, text="SUGGESTED FIX", background=PANEL, foreground="#ffffff", anchor="w",
+                 padx=8, pady=8, font=("Segoe UI", 12, "bold")).pack(fill="x")
+        self.note = dark_text(advice_box, width=48, height=5, wrap="word", font=("Segoe UI", 11))
+        self.note.configure(background=PANEL)
+        self.note.pack(fill="both", expand=True)
+        self.table = ttk.Treeview(bottom, columns=("line", "level", "finding"), show="headings", height=5)
+        for column, width in (("line", 60), ("level", 130), ("finding", 420)):
+            self.table.heading(column, text=column, anchor="w")
+            self.table.column(column, width=width, stretch=column == "finding")
+        scrolled(self.table)
+        self.table.bind("<<TreeviewSelect>>", self.jump)
 
-    def fingerprint(path):
-        with open(path, "rb") as file:
-            return hashlib.file_digest(file, "sha256").hexdigest()
+        for label in LEVELS:
+            name = view.slug(label)
+            colour = view.COLOURS[label]
+            self.code.tag_configure(name, foreground=colour)
+            self.code.tag_configure("tint_" + name, background=view.TINTS[label])
+            self.table.tag_configure(name, foreground=colour)
+            self.file_table.tag_configure(name, foreground=colour)
+        self.code.tag_raise("current")
+        self.code.tag_raise("sel")
 
-    def show(path):
-        code, findings, message = read_file(path)
-        invite.place_forget()
-        order = list(LEVELS)
-        findings = sorted(findings, key=lambda f: (order.index(f[1]), f[0]))
-        marks = {}  # line -> most urgent level on it
-        for line, label, _ in findings:
-            marks.setdefault(line, label)
+        hint = "Drop a file or folder here, or click to choose a file" if TkinterDnD else "Click to choose a file"
+        self.invite = tk.Label(source, text=hint, background=BACK, foreground=MUTED, cursor="hand2", font=("Segoe UI", 16))
+        self.invite.place(relx=0.5, rely=0.5, anchor="center")
+        self.invite.bind("<Button-1>", lambda _event: self.choose_file())
+        root.bind("<Control-o>", lambda _event: self.choose_file())
+        if TkinterDnD:
+            root.drop_target_register(DND_FILES)
+            root.dnd_bind("<<Drop>>", lambda event: self.open_paths(root.tk.splitlist(event.data)))
 
-        view.configure(state="normal")
-        view.delete("1.0", "end")
-        for number, text in enumerate(code.split("\n"), 1):
-            view.insert("end", "\u258c" if number in marks else " ", (marks[number],) if number in marks else ())
-            view.insert("end", f"{number:>5}  ", "number")
-            view.insert("end", f"{text}\n")
-        for line, label in marks.items():
-            view.tag_add(f"tint {label}", f"{line}.0", f"{line + 1}.0")
-        view.configure(state="disabled")
+    # ---------------------------------------------------------------- scanning (in a worker thread)
+    def open_paths(self, paths, after=""):
+        paths = [str(Path(p)) for p in paths]
+        if not paths:
+            return
+        self.generation += 1
+        folder = len(paths) == 1 and Path(paths[0]).is_dir()
+        self.reports, self.current, self.hidden = [], None, set()
+        self.root_path = paths[0] if folder else ""
+        self.single = len(paths) == 1 and not folder
+        self.dropped, self.failure, self.after_scan, self.banner = 0, "", after, ""
+        self.file_table.delete(*self.file_table.get_children())
+        self.files.clear()
+        self.status.set("Scanning...")
+        threading.Thread(target=self.work, args=(paths, self.generation), daemon=True).start()
+        if not self.polling:
+            self.polling = True
+            self.root.after(60, self.poll)
 
-        table.delete(*table.get_children())
-        details.clear()
-        for line, label, advice in findings:
-            row = table.insert("", "end", values=(line, LEVELS[label][1], advice), tags=(label,))
-            details[row] = (line, label, advice)
+    def work(self, paths, generation):
+        """Runs in a thread. It only reads files and queues results; widgets stay in the main thread."""
+        count = 0
+        try:
+            for given in paths:
+                for path in walk(given):
+                    if generation != self.generation:
+                        return
+                    report = read_file(path)
+                    report.code = view.prepare(report.code)  # also keeps memory small for big files
+                    count += 1
+                    self.results.put((generation, "report", report))
+        except Exception as error:  # a bug must show in the window, not vanish in a thread
+            self.results.put((generation, "error", f"{type(error).__name__}: {error}"))
+        self.results.put((generation, "done", count))
 
-        for child in strip.winfo_children():
+    def poll(self):
+        done = False
+        try:
+            while True:
+                generation, kind, payload = self.results.get_nowait()
+                if generation != self.generation:
+                    continue
+                if kind == "report":
+                    self.add_report(payload)
+                elif kind == "error":
+                    self.failure = payload
+                else:
+                    done = True
+                    self.finish(payload)
+        except queue.Empty:
+            pass
+        except Exception as error:  # a bug here must not leave the window stuck on "Scanning..."
+            self.report_error(type(error), error, error.__traceback__)
+            done = True
+        if done:
+            self.polling = False
+        else:
+            self.root.after(60, self.poll)
+
+    def add_report(self, report):
+        if not (report.findings or report.error or self.single):
+            return  # files with nothing to report are not listed
+        self.reports.append(report)
+        if len(self.reports) >= 2 * view.MAX_LISTED_FILES:
+            self.trim()
+
+    def trim(self):
+        """Keep the most urgent files and count the rest, so a huge folder cannot hide the worst file."""
+        ordered = view.sort_reports(self.reports)
+        self.dropped += max(0, len(ordered) - view.MAX_LISTED_FILES)
+        self.reports = ordered[:view.MAX_LISTED_FILES]
+
+    def finish(self, count):
+        self.trim()
+        ordered = self.reports
+        many = len(ordered) > 1 or bool(self.root_path)
+        self.file_table.delete(*self.file_table.get_children())
+        self.files.clear()
+        if many:
+            if not self.sidebar.winfo_ismapped():
+                self.sidebar.pack(side="left", fill="y", before=self.main)
+            for report in ordered:
+                worst = view.worst_label(report)
+                row = self.file_table.insert("", "end", values=(view.file_label(report.path, self.root_path), report.score or ""),
+                                             tags=(view.slug(worst),) if worst else ())
+                self.files[row] = report
+        else:
+            self.sidebar.pack_forget()
+        notes = [self.after_scan] if self.after_scan else []
+        if not self.single:
+            notes.append(f"{count} file(s) scanned, {len(ordered) + self.dropped} with findings.")
+        if not ordered:
+            notes.append("Nothing found. This does not prove they are safe.")
+        if self.dropped:
+            notes.append(f"Showing the {len(ordered)} most urgent. The command line lists every file.")
+        if self.failure:
+            notes.append("Scan stopped: " + self.failure)
+        self.banner = " ".join(notes)
+        self.show(ordered[0] if ordered else None)
+        if many and ordered:
+            self.file_table.selection_set(self.file_table.get_children()[0])
+
+    # ---------------------------------------------------------------- showing a result
+    def show(self, report):
+        self.current = report
+        self.invite.place_forget()
+        if report is None:
+            for text in (self.digest, self.notes_text):
+                text.set("")
+            self.name_text.set("no findings")
+            self.status.set(self.banner)
+            fill(self.note, "")
+            self.paint_code("", [])
+            self.fill_table([])
+            self.update_tally([])
+            self.update_meter(0)
+            return
+        self.paint_code(report.code, report.findings)
+        self.fill_table(report.findings)
+        self.update_tally(report.findings)
+        self.update_meter(report.score, report.error)
+        self.name_text.set(Path(report.path).name)
+        facts = "" if report.error else view.header_facts(report)
+        self.status.set("  ".join(part for part in (self.banner, status_line(report), facts) if part))
+        self.notes_text.set("Not checked: " + "; ".join(dict.fromkeys(report.notes)) if report.notes else "")
+        self.digest.set(f"sha-256 {report.sha256}" if report.sha256 else "")
+        first = view.sort_findings(report.findings)
+        self.accent.configure(background=view.COLOURS[first[0].label] if first else MUTED)
+        fill(self.note, view.fix_text(first[0]) if first else ("" if report.error else "No action found. This does not prove the file is safe."))
+
+    def paint_code(self, code, findings):
+        marks = view.line_marks(findings)
+        lines = code.split("\n") if code else []
+        self.code.configure(state="normal")
+        self.code.delete("1.0", "end")
+        for number, text in enumerate(lines, 1):
+            level = marks.get(number)
+            self.code.insert("end", "\u258c" if level else " ", (view.slug(level),) if level else (),
+                             f"{number:>5}  ", "number", text + "\n")
+        for line, level in marks.items():
+            if line <= len(lines):
+                self.code.tag_add("tint_" + view.slug(level), f"{line}.0", f"{line + 1}.0")
+        self.code.configure(state="disabled")
+
+    def fill_table(self, findings):
+        self.table.delete(*self.table.get_children())
+        self.rows.clear()
+        for f in view.visible_findings(findings, self.hidden):
+            row = self.table.insert("", "end", values=(f.line, view.SHOWN[f.label], f.advice), tags=(view.slug(f.label),))
+            self.rows[row] = f
+
+    def update_tally(self, findings):
+        counts = view.tally(findings)
+        for label, counter in self.counters.items():
+            off = label in self.hidden
+            counter.configure(text=f"{view.SHOWN[label]} {counts[label]}", foreground=MUTED if off or not counts[label] else TEXT)
+        for child in self.strip.winfo_children():
             child.destroy()
-        position = 0
-        for label, (colour, shown) in LEVELS.items():
-            count = sum(found == label for _, found, _ in findings)
-            counters[label].configure(text=f"{shown} {count}", foreground=TEXT if count else MUTED)
-            if count:
-                share = count / len(findings)
-                tk.Frame(strip, background=colour).place(relx=position, relwidth=share, relheight=1)
+        position = 0.0
+        for label in LEVELS:
+            if counts[label]:
+                share = counts[label] / len(findings)
+                tk.Frame(self.strip, background=view.COLOURS[label]).place(relx=position, relwidth=share, relheight=1)
                 position += share
 
-        opened[:] = [path] if Path(path).is_file() else []
-        try:
-            digest.set(f"sha-256 {fingerprint(path)}" if opened else "")
-        except OSError:
-            opened.clear()
-            digest.set("")
-        accent.configure(background=LEVELS[findings[0][1]][0] if findings else MUTED)
-        fill(note, recommend(findings) if code else "")
-        name_text.set(Path(path).name)
-        status.set(message)
+    def update_meter(self, score, error=""):
+        colour = view.risk_colour(score) if score else MUTED
+        self.meter_fill.configure(background=colour)
+        self.meter_fill.place(relx=0, rely=0, relwidth=min(score, 100) / 100, relheight=1)
+        self.meter_text.set(error or (f"risk {score}/100 \u00b7 {verdict(score)}" if score else "no sign of malware found"))
+        self.meter_label.configure(foreground=colour)
 
-    def choose(_event=None):
+    # ---------------------------------------------------------------- reacting to clicks
+    def toggle(self, level):
+        self.hidden ^= {level}
+        if self.current:
+            self.fill_table(self.current.findings)
+            self.update_tally(self.current.findings)
+
+    def pick_file(self, _event):
+        selected = self.file_table.selection()
+        report = self.files.get(selected[0]) if selected else None
+        if report is not None and report is not self.current:
+            self.hidden.clear()
+            self.show(report)
+
+    def jump(self, _event):
+        selected = self.table.selection()
+        if not selected or selected[0] not in self.rows:
+            return
+        f = self.rows[selected[0]]
+        line = min(f.line, view.MAX_SHOWN_LINES + 1)
+        self.code.tag_remove("current", "1.0", "end")
+        self.code.tag_add("current", f"{line}.0", f"{line + 1}.0")
+        self.code.see(f"{line}.0")
+        self.accent.configure(background=view.COLOURS[f.label])
+        fill(self.note, view.fix_text(f))
+
+    # ---------------------------------------------------------------- buttons
+    def choose_file(self):
         path = filedialog.askopenfilename(filetypes=[("All files", "*.*"), ("Python", "*.py")])
         if path:
-            show(path)
+            self.open_paths([path])
 
-    def mark():
-        if not opened:
-            status.set("Open a file first.")
+    def choose_folder(self):
+        path = filedialog.askdirectory(title="Choose a folder to check")
+        if path:
+            self.open_paths([path])
+
+    def scanned_file(self):
+        """The open file, if it was really scanned and still exists."""
+        if self.current and not self.current.error and Path(self.current.path).is_file():
+            return Path(self.current.path)
+        self.status.set("Open a file first.")
+        return None
+
+    def mark(self):
+        path = self.scanned_file()
+        if not path:
             return
-        if messagebox.askyesno("Mark as malware", "Are you sure this file is malware?"):
-            try:
-                add_fingerprints(fingerprint(opened[0]))
-            except OSError as error:
-                status.set(f"Could not save: {type(error).__name__}")
-                return
-            show(opened[0])
+        if not messagebox.askyesno("Mark as malware", "Are you sure this file is malware?\n\nHarvest will remember its fingerprint, "
+                                   "the fingerprint of its imports (its family), and facts about it (not the file)."):
+            return
+        try:
+            added, family = learn.mark_malware(path)
+        except (OSError, learn.LearnError) as error:
+            self.status.set(f"Could not save: {error if isinstance(error, learn.LearnError) else type(error).__name__}")
+            return
+        self.open_paths([path], after=("Remembered." if added else "Already remembered.") + (" Family fingerprint saved too." if family else ""))
 
-    def import_list():
+    def import_list(self):
         path = filedialog.askopenfilename(title="Choose a list of SHA-256 fingerprints",
                                           filetypes=[("Text or CSV", "*.txt *.csv"), ("All files", "*.*")])
         if not path:
             return
         try:
-            added = add_fingerprints(Path(path).read_text(errors="ignore"))
+            with open(path, "rb") as file:
+                added = add_fingerprints(file.read(MAX_LIST_BYTES).decode("utf-8", "ignore"))
         except OSError as error:
-            status.set(f"Could not import: {type(error).__name__}")
+            self.status.set(f"Could not import: {type(error).__name__}")
             return
-        if opened:
-            show(opened[0])
-        status.set(f"Added {added} new fingerprint(s).")
+        self.status.set(f"Added {added} new fingerprint(s). Open the file again to check it against them.")
 
-    def guide():
-        window = tk.Toplevel(root)
+    def export(self):
+        if not self.reports and not self.current:
+            self.status.set("Nothing to export yet.")
+            return
+        path = filedialog.asksaveasfilename(defaultextension=".json", filetypes=[("JSON", "*.json"), ("SARIF", "*.sarif")])
+        if not path:
+            return
+        reports = self.reports or [self.current]
+        write = exports.to_sarif if path.lower().endswith(".sarif") else exports.to_json
+        try:
+            Path(path).write_text(write(reports, self.root_path or str(Path(reports[0].path).parent)), encoding="utf-8")
+        except OSError as error:
+            self.status.set(f"Could not save: {type(error).__name__}")
+            return
+        self.status.set(f"Saved {Path(path).name}")
+
+    def copy_for_ai(self):
+        path = self.scanned_file()
+        if not path:
+            return
+        try:
+            text = learn.ai_summary(self.current, learn.read_limited(path))
+        except (OSError, learn.LearnError) as error:
+            self.status.set(f"Could not read: {error if isinstance(error, learn.LearnError) else type(error).__name__}")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)
+        self.status.set("Copied: hashes, import names and short strings (secrets removed), not the file. Read it before you paste it.")
+
+    def guide(self):
+        window = tk.Toplevel(self.root)
         window.title("Guide")
         window.configure(background=BACK)
-        text = dark_text(window, width=75, height=34, wrap="word", font=(MONO, 11))
+        text = dark_text(window, width=92, height=40, wrap="word", font=(MONO, 11))
         text.pack(fill="both", expand=True)
         fill(text, GUIDE)
-
-    def jump(_event):
-        if not table.selection():
-            return
-        line, label, advice = details[table.selection()[0]]
-        view.tag_remove("current", "1.0", "end")
-        view.tag_add("current", f"{line}.0", f"{line + 1}.0")
-        view.see(f"{line}.0")
-        accent.configure(background=LEVELS[label][0])
-        fill(note, f"line {line} \u00b7 {LEVELS[label][1]}\n\n{advice}\n\n{recommend([(line, label, advice)])}")
-
-    for text, command in (("Open", choose), ("Mark as malware", mark),
-                          ("Import fingerprints", import_list), ("Guide", guide)):
-        ttk.Button(menu, text=text, command=command, style="Menu.TButton").pack(side="left")
-    invite.bind("<Button-1>", choose)
-    table.bind("<<TreeviewSelect>>", jump)
-    if TkinterDnD:
-        root.drop_target_register(DND_FILES)
-        root.dnd_bind("<<Drop>>", lambda event: show(root.tk.splitlist(event.data)[0]))
-    return show
 
 
 def main():
     window = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
-    open_file = build(window)
+    app = App(window)
     if len(sys.argv) > 1:
-        open_file(sys.argv[1])
+        app.open_paths(sys.argv[1:])
     window.mainloop()
 
 

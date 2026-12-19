@@ -96,7 +96,7 @@ def main():
         lines = text.split("\n")
         expected = {(number, LABELS[tag]) for number, line in enumerate(lines, 1)
                     for tag in re.findall(r"!(weak|quantum|strong|suspicious)\b", line)}
-        got = {(number, label) for number, label, _ in analyze(path, path.read_bytes())[1]}
+        got = {(f.line, f.label) for f in analyze(path, path.read_bytes()).findings}
         for number, label in sorted(expected - got):
             print(f"MISSED       {name}:{number}  {label}  {lines[number - 1].strip()[:60]}")
         for number, label in sorted(got - expected):
@@ -105,6 +105,7 @@ def main():
         expected_total += len(expected)
         false_total += len(got - expected)
     print(f"\nScore: found {found_total} of {expected_total}, {false_total} false alarm(s)")
+    return found_total, expected_total, false_total
 
 
 if __name__ == "__main__":

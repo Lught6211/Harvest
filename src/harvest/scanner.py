@@ -1,146 +1,360 @@
-"""Crypto health check, v0.2. Reads Python source; never runs it."""
+"""Reads a file in memory, runs every check and returns a Report. It never runs what it reads and never
+writes to disk: archives and hidden payloads are unpacked in memory only."""
 import ast
+import hashlib
 import os
-import sys
+import re
 from pathlib import Path
 
+from harvest import rules as rule_engine
+from harvest.detectors import certs, deobfuscate
+from harvest.detectors import pe as pe_reader
 from harvest.detectors.crypto import find_crypto
-from harvest.detectors.file_structure import check_file
-from harvest.detectors.malware import find_malware
+from harvest.detectors.file_structure import check_name, check_ole, read_zip, sniff
 from harvest.detectors.hardcoded_secrets import find_secrets
-from harvest.detectors.signatures import read_signatures
+from harvest.detectors.malware import check_identity
+from harvest.detectors.pyast import Names
+from harvest.detectors.python_risks import find_risks
+from harvest.detectors.util import Strings, snippet
+from harvest.model import LEVELS, Finding, Report
+from harvest.rulebook import MALWARE, SECRETS, VULNERABILITY
 
-MAX_BYTES = 1_000_000
-MAX_OTHER_BYTES = 20_000_000
-SKIP_FOLDERS = {".venv", "venv", ".git", "site-packages"}
+MAX_PYTHON_BYTES = 2_000_000
+MAX_BYTES = 20_000_000
+MAX_DEPTH = 3
+MAX_FINDINGS = 500
+MAX_HIDDEN_PIECES = 12
+MAX_ARCHIVE_BYTES = 100_000_000
+API_RULES = {r.id for r in MALWARE if r.api}
+API_RULE_LIST = [r for r in MALWARE if r.api]
+NOT_IMPORTED = 0.6   # a function name that is only text in the file counts for less than a real import
+SKIP_FOLDERS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "site-packages", "__pycache__", ".tox", ".mypy_cache"}
+SKIP_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".mp3", ".mp4", ".mov", ".avi", ".mkv",
+                   ".woff", ".woff2", ".ttf", ".eot", ".otf", ".pyc", ".class"}
+JOINED_TEXT = re.compile(rb"([\"'])[ \t]*[&+][ \t]*\1")  # "vss" & "admin" -> "vssadmin"
+KIND_NAMES = {"elf": "Linux program (ELF)", "macho": "macOS program (Mach-O)", "ole": "Office document (old format)",
+              "pdf": "PDF document", "lnk": "Windows shortcut", "archive": "archive (not a zip)", "binary": "binary file"}
 
 
-def scan_source(source):
-    tree = ast.parse(source)
-    return sorted(find_crypto(tree) + find_secrets(tree))
+class Context:
+    """Shared by one scan and everything unpacked from it, so the limits apply to the whole tree."""
 
-
-def is_python(path):
-    return Path(path).suffix.lower() in (".py", ".pyw")
+    def __init__(self):
+        self.custom, self.notes = rule_engine.load_approved()
+        self.hidden_left = MAX_HIDDEN_PIECES
+        self.archive_bytes = 0
 
 
 def size_limit(path):
-    return MAX_BYTES if is_python(path) else MAX_OTHER_BYTES
+    return MAX_PYTHON_BYTES if Path(path).suffix.lower() in (".py", ".pyw") else MAX_BYTES
 
 
-def analyze(path, data):
-    """Return (code to show, findings, whether the crypto check could read it)."""
-    # malware positions are counted in the same line endings as the text that is shown
-    original = data
-    if b"\x00" not in data[:8192]:
-        data = data.replace(b"\r\n", b"\n")
-    bad = check_file(path, original) + find_malware(data)
-    if original != data:
-        bad += [hit for hit in find_malware(original) if hit[1] == "KNOWN MALWARE" and hit not in bad]
-    if not is_python(path):
-        code, findings = read_signatures(data, bad)
-        return code, findings, True
-    code = data.decode("utf-8-sig", "replace").replace("\r", "\n")
-    findings = [(data.count(b"\n", 0, at) + 1, label, advice) for at, label, advice in bad]
+def normalise_text(data):
+    """UTF-8 with \\n line ends, so a line number means the same thing in the file and on screen."""
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        data = data.decode("utf-16", "replace").encode("utf-8")
+    elif data[:3] == b"\xef\xbb\xbf":
+        data = data[3:]
+    return data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+
+
+def line_numbers(data, positions):
+    """Line number of each byte position, in one pass over the data."""
+    result, count, last = {}, 0, 0
+    for at in sorted(set(positions)):
+        at = min(at, len(data))
+        count += data.count(b"\n", last, at)
+        last = at
+        result[at] = count + 1
+    return result
+
+
+def weigh_api(f, imported):
+    """A Windows function name counts fully when the program really imports it."""
+    if f.rule in API_RULES and not imported:
+        return f._replace(weight=round(f.weight * NOT_IMPORTED), advice=f.advice + " (names are in the file but not imported)")
+    return f
+
+
+def hidden_pieces(data, outer_kind, name, ctx, depth, anchor):
+    """Findings about programs and text hidden inside `data`. anchor(offset, text) gives a line number."""
+    hits = []
+    for piece in deobfuscate.find_hidden(data):
+        if ctx.hidden_left <= 0:
+            hits.append(Finding(anchor(piece.offset, "more hidden content"), "SUSPICIOUS",
+                                "Stopped checking hidden content: too many pieces", "hidden.limit", (), 5))
+            break
+        ctx.hidden_left -= 1
+        line = anchor(piece.offset, f"hidden {piece.how}")
+        if piece.is_program:
+            plain = piece.how == "plain"
+            weight = 25 if plain and outer_kind == "pe" else 60 if plain else 55
+            tags = ("T1027.009",) if plain else ("T1027", "T1140")
+            hits.append(Finding(line, "SUSPICIOUS", f"A Windows program is hidden inside this file ({piece.how}); Harvest checked it separately",
+                                "hidden.program-plain" if plain else "hidden.program-encoded", tags, weight))
+            if depth < MAX_DEPTH:
+                child = analyze(f"{name}[{piece.how}]", piece.payload, depth + 1, ctx)
+                hits += [f._replace(line=line, advice=f"Inside the hidden program: {f.advice}")
+                         for f in child.findings if f.label != "STRONG"]
+        else:
+            text = deobfuscate.as_text(piece.payload)
+            for f in rule_engine.run(MALWARE + ctx.custom, text, "", "text"):
+                hits.append(f._replace(line=line, advice=f"Hidden ({piece.how}) text: {f.advice}"))
+    return hits
+
+
+def scan_python(text, ctx, notes):
     try:
-        return code, sorted(findings + scan_source(data)), True
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
-        return code, findings, False
+        tree = ast.parse(text)
+    except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError):
+        notes.append("Python structure was NOT read (the file is not valid Python); only text patterns were checked")
+        return []
+    try:
+        names = Names(tree)
+        found = find_crypto(tree, names) + find_risks(tree, names) + find_secrets(tree)
+    except RecursionError:
+        notes.append("Python structure was only partly read (nested too deeply)")
+        return []
+    return [Finding(*item) for item in found]
 
 
-def problems(findings):
-    return sum(label != "STRONG" for _, label, _ in findings)
+def scan_text(name, ext, data, kind, ctx, depth, notes):
+    """Source code, scripts, settings files and plain text. Returns (code to show, findings)."""
+    data = normalise_text(data)
+    code = data.decode("utf-8", "replace")
+    raw = rule_engine.run(MALWARE + ctx.custom + SECRETS, data, ext, kind)
+    raw += rule_engine.run(VULNERABILITY, rule_engine.mask_comments(data, ext), ext, kind)
+    hits = [weigh_api(f, False) for f in raw]
+    lines = line_numbers(data, [f.line for f in hits])
+    hits = [f._replace(line=lines[f.line]) for f in hits]
+    joined = JOINED_TEXT.sub(b"", data)  # the same lines, with text pieces glued back together
+    if joined != data:
+        extra = rule_engine.run(MALWARE + ctx.custom, joined, ext, kind, skip={f.rule for f in hits})
+        glued = line_numbers(joined, [f.line for f in extra])
+        hits += [weigh_api(f._replace(line=glued[f.line], advice=f.advice + " (hidden by splitting the text)"), False) for f in extra]
+    if ext in (".py", ".pyw"):
+        hits += scan_python(code, ctx, notes)
+    elif ext in rule_engine.C_STYLE | rule_engine.HASH_STYLE:
+        notes.append("Not a Python file: text patterns only, so a match is a hint, not proof")
+    if b"BEGIN CERTIFICATE" in data:
+        at = line_numbers(data, [data.find(b"BEGIN CERTIFICATE")])
+        hits += [f._replace(line=next(iter(at.values()))) for f in certs.check_certificate(data)]
+
+    def anchor(offset, _text):
+        return line_numbers(data, [offset])[min(offset, len(data))]
+
+    hits += hidden_pieces(data, "text", name, ctx, depth, anchor)
+    return code, hits, None
+
+
+def scan_pe(name, ext, data, ctx, depth, notes):
+    pe = pe_reader.parse(data)
+    if pe is None:
+        return scan_binary(name, ext, data, "binary", ctx, depth, notes)
+    lines, where = pe_reader.describe(pe, len(data))
+    hits = pe_reader.check(pe, where, data)
+    if pe.managed:
+        notes.append(".NET program: only names inside it are checked; its code is not decompiled")
+    notes.append("A certificate, if attached, is not checked for validity")
+
+    imported = set()
+    names = pe.names
+    blob = "\n".join(names).encode("latin-1", "replace")
+    for f in rule_engine.run(API_RULE_LIST, blob):
+        imported.add(f.rule)
+        index = blob.count(b"\n", 0, f.line)
+        hits.append(f._replace(line=where.get(f"import:{names[index]}", where["imports"])))
+
+    strings = Strings(data)
+    if strings.truncated:
+        notes.append("Only the first 8 MB of text inside the file was checked")
+    found = rule_engine.run(MALWARE + ctx.custom + SECRETS + VULNERABILITY, strings.blob, ext, "pe", skip=imported)
+    for f in found:
+        offset, text = strings.piece(f.line)
+        lines.append(f"0x{offset:08X}  {snippet(text)}")
+        hits.append(weigh_api(f._replace(line=len(lines)), False))
+
+    def anchor(offset, label):
+        lines.append(f"0x{offset:08X}  {label}")
+        return len(lines)
+
+    hits += hidden_pieces(data, "pe", name, ctx, depth, anchor)
+    return "\n".join(lines), hits, pe
+
+
+def scan_binary(name, ext, data, kind, ctx, depth, notes):
+    lines = [f"FILE       {KIND_NAMES.get(kind, kind)}, {len(data):,} bytes", "", "MATCHES    text found inside the file"]
+    notes.append("Only readable text inside the file is checked, not its code")
+    if kind == "archive":
+        notes.append("This archive type is not opened (only zip is); its contents were not checked")
+    strings = Strings(data)
+    hits = []
+    for f in rule_engine.run(MALWARE + ctx.custom + SECRETS + VULNERABILITY, strings.blob, ext, kind):
+        offset, text = strings.piece(f.line)
+        lines.append(f"0x{offset:08X}  {snippet(text)}")
+        hits.append(weigh_api(f._replace(line=len(lines)), False))
+    if kind == "elf" and b"UPX!" in data[:4096]:
+        hits.append(Finding(1, "SUSPICIOUS", "Packed with UPX, which hides the real code", "elf.upx", ("T1027.002",), 25))
+    if kind == "ole":
+        notes.append("Macro code is not unpacked; only the presence of macros is detected")
+        hits += [f._replace(line=1) for f in check_ole(data)]
+    if kind == "binary" and ext in (".der", ".cer", ".crt"):
+        hits += [f._replace(line=1) for f in certs.check_certificate(data)]
+
+    def anchor(offset, label):
+        lines.append(f"0x{offset:08X}  {label}")
+        return len(lines)
+
+    hits += hidden_pieces(data, kind, name, ctx, depth, anchor)
+    return "\n".join(lines), hits, None
+
+
+def scan_zip(name, ext, data, ctx, depth, notes):
+    members, problems = read_zip(data)
+    lines = [f"FILE       zip archive, {len(members)} files, {len(data):,} bytes", "", "CONTENTS"]
+    hits = [f._replace(line=1) for f in problems]
+    for member, content, member_hits in members:
+        size = f"{len(content):>12,}" if content is not None else f"{'?':>12}"
+        lines.append(f"  {snippet(member.encode('utf-8', 'replace'), 70):<70}{size}")
+        line = len(lines)
+        hits += [f._replace(line=line) for f in member_hits]
+        if Path(member).name.lower() == "vbaproject.bin" and ext in (".docx", ".xlsx", ".pptx"):
+            hits.append(Finding(line, "SUSPICIOUS", "Macros inside a file type that cannot hold macros", "office.macro-in-plain-format", ("T1059.005",), 35))
+        if content is None or depth >= MAX_DEPTH:
+            continue
+        ctx.archive_bytes += len(content)
+        if ctx.archive_bytes > MAX_ARCHIVE_BYTES:
+            hits.append(Finding(line, "SUSPICIOUS", "Archive unpacks to too much data; the rest was not checked", "zip.too-large", (), 5))
+            break
+        child = analyze(member, content, depth + 1, ctx)
+        shown = snippet(member.encode("utf-8", "replace"), 40)
+        hits += [f._replace(line=line, advice=f"In {shown}: {f.advice}") for f in child.findings]
+    notes.append("Files inside the zip were each checked in memory; password-protected ones cannot be")
+    return "\n".join(lines), hits, None
+
+
+def finish(hits, code):
+    """Clamp line numbers, drop repeats, keep the most urgent findings if there are too many."""
+    count = code.count("\n") + 1
+    seen, unique = set(), []
+    for f in hits:
+        f = f._replace(line=max(1, min(f.line, count)))
+        if f not in seen:
+            seen.add(f)
+            unique.append(f)
+    unique.sort(key=lambda f: (LEVELS.index(f.label), f.line, f.rule))
+    del unique[MAX_FINDINGS:]
+    return sorted(unique, key=lambda f: (f.line, LEVELS.index(f.label), f.rule))
+
+
+def analyze(path, data, depth=0, ctx=None):
+    """Check the bytes of one file. `path` is used for its name only."""
+    ctx = ctx or Context()
+    name = Path(str(path)).name
+    ext = Path(name).suffix.lower()
+    kind = sniff(data)
+    report = Report(str(path), size=len(data), kind=kind, sha256=hashlib.sha256(data).hexdigest())
+    if depth == 0:
+        report.notes += ctx.notes
+    notes, parsed = [], None
+    if kind == "text":
+        code, hits, parsed = scan_text(name, ext, data, kind, ctx, depth, notes)
+    elif kind == "pe":
+        code, hits, parsed = scan_pe(name, ext, data, ctx, depth, notes)
+    elif kind == "zip":
+        code, hits, parsed = scan_zip(name, ext, data, ctx, depth, notes)
+    else:
+        code, hits, parsed = scan_binary(name, ext, data, kind, ctx, depth, notes)
+    imports = 0
+    if isinstance(parsed, pe_reader.Pe):
+        report.imphash, imports = parsed.imphash, len(parsed.names)
+    hits += [f._replace(line=1) for f in check_identity(data, report.sha256, report.imphash, imports)]
+    hits += [f._replace(line=1) for f in check_name(path, kind)]
+    report.code = code
+    report.findings = finish(hits, code)
+    report.notes += notes
+    if len(hits) > MAX_FINDINGS:
+        report.notes.append(f"Only the {MAX_FINDINGS} most urgent findings are listed")
+    return report
+
+
+def read_file(path):
+    """Read and check one file from disk."""
+    path = Path(path)
+    report = Report(str(path))
+    try:
+        if not path.is_file():
+            report.error = "Not a file."
+            return report
+        if path.stat().st_size > size_limit(path):
+            report.error = f"Not scanned: larger than {size_limit(path) // 1_000_000} MB."
+            return report
+        data = path.read_bytes()
+    except (OSError, MemoryError) as error:
+        report.error = f"Not scanned: {type(error).__name__}"
+        return report
+    try:
+        return analyze(path, data)
+    except Exception as error:  # a bug on one odd file must not end the whole scan, and must not pass unseen
+        report.error = f"Not scanned: internal error ({type(error).__name__}). Please report this kind of file."
+        return report
+
+
+def folder_id(folder):
+    """Which folder this really is, so a junction or mount that leads back into the scan is noticed."""
+    try:
+        info = os.stat(folder)
+    except OSError:
+        return None
+    return (info.st_dev, info.st_ino) if info.st_ino else None
+
+
+def walk(root, on_skip=lambda path, reason: None):
+    """Every regular file under a folder (or the file itself). Links are not followed."""
+    root = Path(root)
+    if not root.is_dir():
+        yield root
+        return
+    seen = set()
+    is_junction = getattr(os.path, "isjunction", lambda path: False)  # Python 3.12+ on Windows
+    for folder, subfolders, files in os.walk(root, onerror=lambda e: on_skip(e.filename, type(e).__name__)):
+        here = folder_id(folder)
+        if here is not None and here in seen:
+            subfolders[:] = []  # already scanned: a loop
+            continue
+        seen.add(here)
+        subfolders[:] = sorted(f for f in subfolders if f not in SKIP_FOLDERS and not Path(folder, f).is_symlink()
+                               and not is_junction(Path(folder, f)))
+        for name in sorted(files):
+            path = Path(folder, name)
+            if path.suffix.lower() in SKIP_EXTENSIONS:
+                continue
+            if path.is_symlink() or not path.is_file():
+                on_skip(path, "not a normal file")
+                continue
+            yield path
 
 
 # most urgent first
 ACTIONS = {
     "KNOWN MALWARE": "Do not open it. Delete it and run a full antivirus scan. If you already ran it, "
                      "disconnect from the internet and change your passwords from another device.",
-    "SUSPICIOUS": "Do not run it until you know where it came from. Search its SHA-256 on virustotal.com.",
+    "SUSPICIOUS": "Do not run it until you know where it came from. Upload its SHA-256 (not the file) to virustotal.com "
+                  "and read the detections. If you wrote it yourself, read the flagged lines.",
     "WEAK NOW": "Fix these first (see Advice). Change any password or key that is written in the file.",
     "QUANTUM RISK": "Not an emergency. Plan the replacement, starting with data that must stay secret for years.",
 }
 
 
 def recommend(findings):
-    found = {label for _, label, _ in findings}
+    found = {f[1] for f in findings}
     steps = [f"{label}: {action}" for label, action in ACTIONS.items() if label in found]
     return "\n".join(steps) or "No action found. This does not prove the file is safe."
 
 
-def read_file(path):
-    """Return (code, findings, status) for one file."""
-    try:
-        if not Path(path).is_file():
-            return "", [], "Not a file. Choose one file."
-        if Path(path).stat().st_size > size_limit(path):
-            return "", [], "Not scanned: file is too large."
-        data = Path(path).read_bytes()
-        code, findings, readable = analyze(path, data)
-    except (OSError, MemoryError) as error:
-        return "", [], f"Not scanned: {type(error).__name__}"
-    status = f"{problems(findings)} problem(s), {len(findings) - problems(findings)} good. "
-    if not readable:
-        status += "Crypto NOT SCANNED: not readable Python."
-    elif not is_python(path):
-        status += "Name search only; packed or encrypted content is not checked."
-    else:
-        status += "No problems does not prove the file is safe."
-    return code, findings, status
-
-
-def safe(text):
-    """Show control characters as text, so a file name cannot drive the terminal."""
-    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in str(text))
-
-
-def python_files(root, on_error):
-    if not root.is_dir():
-        yield root
-        return
-    for folder, subfolders, files in os.walk(root, onerror=on_error):
-        subfolders[:] = sorted(f for f in subfolders if f not in SKIP_FOLDERS)
-        for name in sorted(files):
-            if name.lower().endswith(".py"):
-                yield Path(folder, name)
-
-
-def main(target):
-    root = Path(target)
-    if not root.exists():
-        sys.exit(f"Path not found: {safe(target)}")
-    total = scanned = skipped = 0
-
-    def skip(path, reason):
-        nonlocal skipped
-        skipped += 1
-        print(f"SKIPPED {safe(path)}: {reason}")
-
-    for path in python_files(root, lambda error: skip(error.filename, type(error).__name__)):
-        try:
-            if not path.is_file():
-                skip(path, "not a normal file")
-                continue
-            if path.stat().st_size > size_limit(path):
-                skip(path, "too large")
-                continue
-            _, findings, readable = analyze(path, path.read_bytes())
-        except (OSError, MemoryError) as error:
-            skip(path, type(error).__name__)
-            continue
-        if readable:
-            scanned += 1
-        else:
-            skip(path, "crypto not checked, not readable Python")
-        total += problems(findings)
-        for line, label, advice in findings:
-            print(f"{safe(path)}:{line}  [{label}]  {advice}")
-    print(f"{total} finding(s) in {scanned} file(s), {skipped} skipped")
-
-
-def cli():
-    main(sys.argv[1] if len(sys.argv) > 1 else ".")
-
-
-if __name__ == "__main__":
-    cli()
+def status_line(report):
+    if report.error:
+        return report.error
+    good = len(report.findings) - report.problems
+    score = f" Risk {report.score}/100, {report.verdict}." if report.score else ""
+    return f"{report.problems} problem(s), {good} good.{score}"

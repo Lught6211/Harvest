@@ -1,104 +1,147 @@
 """Finds strong, weak and quantum-risk cryptography in a parsed Python file."""
 import ast
 
-MD5 = ("WEAK NOW", "MD5 is broken; use SHA-256 (passwords: scrypt or Argon2)")
-SHA1 = ("WEAK NOW", "SHA-1 is broken; use SHA-256")
-RSA = ("QUANTUM RISK", "RSA; plan a move to ML-KEM or ML-DSA")
-SIGNATURE = ("QUANTUM RISK", "Elliptic-curve or DSA signature; plan a move to ML-DSA")
-EXCHANGE = ("QUANTUM RISK", "Diffie-Hellman key exchange; plan a move to ML-KEM")
-SHORT_RSA = ("WEAK NOW", "RSA key under 2048 bits; use 2048 or more now, then plan a move to ML-KEM or ML-DSA")
+from harvest.detectors.pyast import Names, argument, mentions
 
-STRONG_HASH = ("STRONG", "Strong hash (for passwords use scrypt or Argon2, not a plain hash)")
-STRONG_CIPHER = ("STRONG", "Strong authenticated encryption")
+WEAK, QUANTUM, STRONG = "WEAK NOW", "QUANTUM RISK", "STRONG"
+PASSWORD_WORDS = ("password", "passwd", "passphrase", "pwd")
+MIN_ITERATIONS = 100_000
+PQ_MODULES = {"oqs", "pqcrypto", "kyber_py", "dilithium_py", "liboqs"}
 
-# full call name ending -> (label, advice)
+
+def spec(rule, label, advice, *tags):
+    return label, advice, rule, tags
+
+
+MD5 = spec("py.md5", WEAK, "MD5 is broken; use SHA-256 (passwords: scrypt or Argon2)", "CWE-328")
+SHA1 = spec("py.sha1", WEAK, "SHA-1 is broken; use SHA-256", "CWE-328")
+DES = spec("py.des", WEAK, "DES is obsolete; use AES-GCM", "CWE-327")
+DES3 = spec("py.3des", WEAK, "3DES is obsolete; use AES-GCM", "CWE-327")
+OLD_CIPHER = spec("py.old-cipher", WEAK, "RC4, RC2, Blowfish, CAST and IDEA are obsolete; use AES-GCM", "CWE-327")
+ECB = spec("py.ecb", WEAK, "ECB mode shows patterns in the data; use AES-GCM", "CWE-327")
+FIXED_IV = spec("py.fixed-iv", WEAK, "Fixed IV or nonce; it must be new and random for every message", "CWE-329")
+FIXED_SALT = spec("py.fixed-salt", WEAK, "Fixed salt; make a new random salt for every password (os.urandom(16))", "CWE-760")
+FEW_ITERATIONS = spec("py.few-iterations", WEAK, f"Under {MIN_ITERATIONS:,} iterations is too fast to resist guessing; use scrypt or Argon2", "CWE-916")
+FAST_PASSWORD_HASH = spec("py.fast-password-hash", WEAK, "A plain fast hash is not safe for passwords; use scrypt, Argon2 or bcrypt", "CWE-916")
+HMAC_MD5 = spec("py.hmac-md5", WEAK, "HMAC with MD5; use SHA-256", "CWE-328")
+RSA = spec("py.rsa", QUANTUM, "RSA; plan a move to ML-KEM or ML-DSA", "CWE-327")
+SHORT_KEY = spec("py.short-key", WEAK, "Key under 2048 bits can be broken now; use 3072 or more, then plan a move to ML-KEM or ML-DSA", "CWE-326")
+EC = spec("py.ec", QUANTUM, "Elliptic curve; plan a move to ML-KEM or ML-DSA")
+SIGNATURE = spec("py.dsa", QUANTUM, "Elliptic-curve or DSA signature; plan a move to ML-DSA")
+EXCHANGE = spec("py.dh", QUANTUM, "Diffie-Hellman key exchange; plan a move to ML-KEM")
+STRONG_HASH = spec("py.sha2", STRONG, "Strong hash (for passwords use scrypt or Argon2, not a plain hash)")
+STRONG_CIPHER = spec("py.aead", STRONG, "Strong authenticated encryption")
+STRONG_KDF = spec("py.kdf", STRONG, "Strong password hashing")
+POST_QUANTUM = spec("py.post-quantum", STRONG, "Post-quantum algorithm (good: it resists quantum computers)")
+
+# full call name ending -> result
 CALLS = {
-    "hashlib.md5": MD5,
-    "hashlib.sha1": SHA1,
-    "DES.new": ("WEAK NOW", "DES is obsolete; use AES-GCM"),
-    "DES3.new": ("WEAK NOW", "3DES is obsolete; use AES-GCM"),
-    "rsa.generate_private_key": RSA,
-    "RSA.generate": RSA,
-    "ec.generate_private_key": ("QUANTUM RISK", "Elliptic curve; plan a move to ML-KEM or ML-DSA"),
-    "ECC.generate": ("QUANTUM RISK", "Elliptic curve; plan a move to ML-KEM or ML-DSA"),
-    "dsa.generate_private_key": SIGNATURE,
-    "DSA.generate": SIGNATURE,
-    "Ed25519PrivateKey.generate": SIGNATURE,
-    "Ed448PrivateKey.generate": SIGNATURE,
-    "X25519PrivateKey.generate": EXCHANGE,
-    "X448PrivateKey.generate": EXCHANGE,
+    "hashlib.md5": MD5, "hashlib.sha1": SHA1,
+    "DES.new": DES, "DES3.new": DES3, "algorithms.TripleDES": DES3,
+    "ARC4.new": OLD_CIPHER, "ARC2.new": OLD_CIPHER, "Blowfish.new": OLD_CIPHER, "CAST.new": OLD_CIPHER,
+    "algorithms.ARC4": OLD_CIPHER, "algorithms.Blowfish": OLD_CIPHER, "algorithms.CAST5": OLD_CIPHER,
+    "algorithms.IDEA": OLD_CIPHER, "algorithms.SEED": OLD_CIPHER,
+    "modes.ECB": ECB,
+    "rsa.generate_private_key": RSA, "RSA.generate": RSA, "rsa.newkeys": RSA, "RSAKey.generate": RSA,
+    "ec.generate_private_key": EC, "ECC.generate": EC,
+    "dsa.generate_private_key": SIGNATURE, "DSA.generate": SIGNATURE,
+    "Ed25519PrivateKey.generate": SIGNATURE, "Ed448PrivateKey.generate": SIGNATURE,
+    "X25519PrivateKey.generate": EXCHANGE, "X448PrivateKey.generate": EXCHANGE,
     "dh.generate_parameters": EXCHANGE,
-    **{f"hashlib.{h}": STRONG_HASH for h in ("sha256", "sha384", "sha512", "sha3_256", "sha3_512", "blake2b", "blake2s")},
-    "hashlib.scrypt": ("STRONG", "Strong password hashing"),
-    "AESGCM": STRONG_CIPHER,
-    "ChaCha20Poly1305": STRONG_CIPHER,
+    **{f"hashlib.{h}": STRONG_HASH for h in ("sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512", "blake2b", "blake2s")},
+    "hashlib.scrypt": STRONG_KDF, "Scrypt": STRONG_KDF, "bcrypt.hashpw": STRONG_KDF, "bcrypt.gensalt": STRONG_KDF,
+    "argon2.PasswordHasher": STRONG_KDF, "argon2.low_level.hash_secret": STRONG_KDF,
+    "AESGCM": STRONG_CIPHER, "AESCCM": STRONG_CIPHER, "ChaCha20Poly1305": STRONG_CIPHER, "Fernet": STRONG_CIPHER,
+    "SecretBox": STRONG_CIPHER, "oqs.KeyEncapsulation": POST_QUANTUM, "oqs.Signature": POST_QUANTUM,
 }
+STRONG_DIGESTS = {"sha224", "sha256", "sha384", "sha512", "sha3_256", "sha3_384", "sha3_512", "blake2b", "blake2s"}
+FAST_HASHES = {"hashlib.sha224", "hashlib.sha256", "hashlib.sha384", "hashlib.sha512", "hashlib.sha3_256",
+               "hashlib.sha3_384", "hashlib.sha3_512", "hashlib.md5", "hashlib.sha1"}
+AUTHENTICATED_MODES = ("MODE_GCM", "MODE_EAX", "MODE_CCM", "MODE_SIV", "MODE_OCB")
+KEY_SIZE_ARGUMENT = {"rsa.generate_private_key": ("key_size", 1), "dsa.generate_private_key": ("key_size", 0),
+                     "dh.generate_parameters": ("key_size", 1), "RSA.generate": ("bits", 0), "DSA.generate": ("bits", 0),
+                     "rsa.newkeys": ("nbits", 0), "RSAKey.generate": ("bits", 0)}
 
 
-def dotted(node):
-    """Turn a.b.c into the string 'a.b.c'."""
-    parts = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-    return ".".join(reversed(parts))
-
-
-def import_names(tree):
-    """Map each short name made by an import to its full name."""
-    names = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names.update({a.asname: a.name for a in node.names if a.asname})
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            names.update({a.asname or a.name: f"{node.module}.{a.name}" for a in node.names})
-    return names
-
-
-def argument(call, keyword, position=None):
-    """Return a literal argument of a call, or None if it is not written out."""
-    for item in call.keywords:
-        if item.arg == keyword and isinstance(item.value, ast.Constant):
-            return item.value.value
-    if position is not None and len(call.args) > position:
-        if isinstance(call.args[position], ast.Constant):
-            return call.args[position].value
-    return None
+def matches(name, key):
+    return name == key or name.endswith("." + key)
 
 
 def check_call(call, names):
-    first, dot, rest = dotted(call.func).partition(".")
-    name = names.get(first, first) + dot + rest
+    """Return a list of (label, advice, rule, tags) for one call."""
+    name = names.full(call.func)
+    if not name:
+        return []
+    results = []
 
-    # shortcut: a name that is assigned (f = hashlib.md5; f()) is missed, needs data-flow tracking
     if name == "hashlib.new":
-        algorithm = argument(call, "name", 0)
+        algorithm = names.value(argument(call, "name", 0))
         if isinstance(algorithm, str):
             name = "hashlib." + algorithm.lower().replace("-", "")
 
-    if name.endswith("AES.new") and len(call.args) > 1 and dotted(call.args[1]).endswith("MODE_GCM"):
-        return STRONG_CIPHER
+    if matches(name, "AES.new"):
+        mode_node = argument(call, "mode", 1)
+        mode = names.full(mode_node) if mode_node is not None else ""
+        if mode.endswith("MODE_ECB"):
+            results.append(ECB)
+        elif mode.endswith(AUTHENTICATED_MODES):
+            results.append(STRONG_CIPHER)
+        nonce = argument(call, "iv", 2)
+        nonce = nonce if nonce is not None else argument(call, "nonce")
+        if nonce is not None and isinstance(names.value(nonce), (bytes, str)) and not mode.endswith("MODE_ECB"):
+            results.append(FIXED_IV)
+        return results
+
+    if any(matches(name, mode) for mode in ("modes.CBC", "modes.CFB", "modes.OFB", "modes.CTR", "modes.GCM")):
+        first = call.args[0] if call.args else None
+        if first is not None and isinstance(names.value(first), (bytes, str)):
+            results.append(FIXED_IV)
+        return results
+
+    if matches(name, "hmac.new") or matches(name, "hmac.digest"):
+        digest = argument(call, "digestmod" if matches(name, "hmac.new") else "digest", 2)
+        text = (names.full(digest) if digest is not None else "") or str(names.value(digest) or "")
+        algorithm = text.lower().replace("-", "").removeprefix("hashlib.")
+        if algorithm == "md5":
+            return [HMAC_MD5]
+        return [STRONG_HASH] if algorithm in STRONG_DIGESTS else []
+
+    if matches(name, "hashlib.pbkdf2_hmac") or matches(name, "PBKDF2HMAC"):
+        salt, iterations = argument(call, "salt", 2), names.value(argument(call, "iterations", 3))
+        if salt is not None and isinstance(names.value(salt), (bytes, str)):
+            results.append(FIXED_SALT)
+        if isinstance(iterations, int):
+            results.append(FEW_ITERATIONS if iterations < MIN_ITERATIONS else STRONG_KDF)
+        return results
 
     for key, result in CALLS.items():
-        if name == key or name.endswith("." + key):
-            if result in (MD5, SHA1) and argument(call, "usedforsecurity") is False:
-                return None
-            if result is RSA:
-                size = argument(call, "key_size", 1) if key.startswith("rsa.") else argument(call, "bits", 0)
-                if isinstance(size, int) and size < 2048:
-                    return SHORT_RSA
-            return result
-    return None
+        if not matches(name, key):
+            continue
+        if result in (MD5, SHA1) and argument(call, "usedforsecurity") is not None \
+                and names.value(argument(call, "usedforsecurity")) is False:
+            return []
+        if result is STRONG_HASH and name in FAST_HASHES and call.args and mentions(call.args[0], PASSWORD_WORDS):
+            result = FAST_PASSWORD_HASH
+        if result in (MD5, SHA1) and call.args and mentions(call.args[0], PASSWORD_WORDS):
+            result = FAST_PASSWORD_HASH
+        if key in KEY_SIZE_ARGUMENT:
+            keyword, position = KEY_SIZE_ARGUMENT[key]
+            size = names.value(argument(call, keyword, position))
+            if isinstance(size, int) and size < 2048:
+                result = SHORT_KEY
+        results.append(result)
+        return results
+    return results
 
 
-def find_crypto(tree):
-    names = import_names(tree)
+def find_crypto(tree, names=None):
+    names = names or Names(tree)
     findings = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
-            result = check_call(node, names)
-            if result:
-                findings.append((node.lineno, *result))
+            findings += [(node.lineno, *result) for result in check_call(node, names)]
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
+            if any(m.split(".")[0] in PQ_MODULES for m in modules) and not getattr(node, "level", 0):
+                findings.append((node.lineno, *POST_QUANTUM))
     return findings

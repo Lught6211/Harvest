@@ -4,5 +4,9 @@ dist/
 __pycache__/
 *.egg-info/
 *.spec
+# data that belongs to one machine
 bad_hashes.txt
+learned/
+rules/
+# harmless but alarming sample files; make them with tools/make_samples.py and tools/challenge.py
 samples/challenge/

@@ -1,100 +1,112 @@
-"""Looks at how a file is built: disguises, Windows program structure, and zip contents."""
+"""How a file is built: what it really is, disguises, Office macros, and zip contents (read in memory only)."""
 import io
 import lzma
-import math
 import re
-import struct
 import zipfile
 import zlib
-from collections import Counter
 from pathlib import Path
 
-from harvest.detectors.malware import find_malware
+from harvest.detectors.util import printable
+from harvest.model import Finding
 
 PROGRAMS = {".exe", ".dll", ".sys", ".scr", ".com", ".ocx", ".cpl", ".pyd", ".efi", ".drv", ".mui", ".node", ".bin"}
-DOUBLE_NAME = re.compile(r"\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|gif|txt|mp[34])\s*\.(exe|scr|com|bat|cmd|js|vbs|ps1|lnk)$", re.I)
-MAX_MEMBERS = 200
-MAX_MEMBER_BYTES = 20_000_000
-MAX_UNPACKED_BYTES = 100_000_000
+DOCUMENTS = {".pdf", ".doc", ".docx", ".docm", ".xls", ".xlsx", ".xlsm", ".ppt", ".pptx", ".rtf", ".csv", ".txt",
+             ".jpg", ".jpeg", ".png", ".gif", ".bmp", ".mp3", ".mp4", ".html", ".htm", ".xml", ".json"}
+DOUBLE_NAME = re.compile(r"\.(pdf|docx?|xlsx?|pptx?|jpe?g|png|gif|txt|mp[34]|zip)\s*\.(exe|scr|com|bat|cmd|js|vbs|ps1|lnk|hta|jar)$", re.I)
+HIDING_CHARACTERS = "\u202e\u202d\u2066\u2067\u2068\u200f"
+RUNNABLE = {"pe", "elf", "macho", "lnk"}
+MAX_MEMBERS, MAX_MEMBER_BYTES, MAX_UNPACKED_BYTES, BOMB_RATIO = 200, 20_000_000, 100_000_000, 200
+MAGIC = ((b"\x7fELF", "elf"), (b"\xfe\xed\xfa\xce", "macho"), (b"\xfe\xed\xfa\xcf", "macho"), (b"\xce\xfa\xed\xfe", "macho"),
+         (b"\xcf\xfa\xed\xfe", "macho"), (b"PK\x03\x04", "zip"), (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "ole"),
+         (b"%PDF", "pdf"), (b"L\0\0\0\x01\x14\x02\0", "lnk"), (b"Rar!", "archive"), (b"7z\xbc\xaf\x27\x1c", "archive"),
+         (b"\x1f\x8b", "archive"), (b"BZh", "archive"), (b"\xfd7zXZ", "archive"))
+VBA_MARKERS = tuple(name.encode("utf-16-le") for name in ("_VBA_PROJECT", "VBA"))
 
 
-def warn(advice):
-    return (0, "SUSPICIOUS", advice)
+def sniff(data):
+    """What the content really is: pe, elf, macho, zip, ole, pdf, lnk, archive, text or binary."""
+    if data[:2] == b"MZ":
+        return "pe"
+    for magic, kind in MAGIC:
+        if data.startswith(magic):
+            return kind
+    if data[:2] in (b"\xff\xfe", b"\xfe\xff") or b"\x00" not in data[:8192]:
+        return "text"
+    return "binary"
 
 
-def entropy(data):
-    """Randomness from 0 to 8 bits per byte. Packed or encrypted data is close to 8."""
-    return -sum(n / len(data) * math.log2(n / len(data)) for n in Counter(data).values()) if data else 0.0
+def hit(label, advice, rule, weight=0, *tags):
+    return Finding(0, label, advice, rule, tags, weight)
 
 
-def check_program(data):
-    """Read the section table of a Windows program."""
-    if len(data) < 0x40:  # too short to be a real program
-        return []
-    try:
-        start = struct.unpack_from("<I", data, 0x3C)[0]
-        if data[start:start + 4] != b"PE\0\0":
-            return []
-        count = struct.unpack_from("<H", data, start + 6)[0]
-        table = start + 24 + struct.unpack_from("<H", data, start + 20)[0]
-        hits = set()
-        for i in range(min(count, 96)):
-            name, _, _, size, offset, _, _, _, _, flags = struct.unpack_from("<8sIIIIIIHHI", data, table + i * 40)
-            executable, writable = flags & 0x20000000, flags & 0x80000000
-            if name.startswith(b"UPX"):
-                hits.add("Packed with UPX, which hides the real code")
-            if executable and writable:
-                hits.add("Has code that can rewrite itself")
-            if executable and size > 512 and entropy(data[offset:offset + min(size, 2_000_000)]) > 7.2:
-                hits.add("Code looks packed or encrypted, so it cannot be inspected")
-        return [warn(advice) for advice in sorted(hits)]
-    except struct.error:
-        return [warn("Damaged or deliberately malformed Windows program")]
-
-
-def check_zip(data):
-    """Look inside a zip without writing anything to disk."""
+def check_name(path, kind):
+    """Problems with the file name compared with what is inside."""
+    name = Path(path).name
+    ext = Path(name).suffix.lower()
     hits = []
-    unpacked = 0
+    if DOUBLE_NAME.search(name):
+        hits.append(hit("SUSPICIOUS", "Program disguised with a double extension", "file.double-extension", 45, "T1036.007"))
+    if any(c in name for c in HIDING_CHARACTERS):
+        hits.append(hit("SUSPICIOUS", "Name contains a hidden right-to-left character that fakes the file type",
+                        "file.rtlo", 50, "T1036.002"))
+    if kind == "pe" and ext not in PROGRAMS:
+        hits.append(hit("SUSPICIOUS", f"Windows program disguised as a {ext or 'file with no extension'}",
+                        "file.disguised-program", 45, "T1036.008"))
+    elif kind in RUNNABLE and ext in DOCUMENTS:
+        hits.append(hit("SUSPICIOUS", f"Program disguised as a {ext} document", "file.disguised-program", 45, "T1036.008"))
+    return hits
+
+
+def check_ole(data):
+    if all(marker in data for marker in VBA_MARKERS):
+        return [hit("SUSPICIOUS", "Office document contains macros (code that can run when it opens)",
+                    "office.macros", 20, "T1059.005", "T1204.002")]
+    return []
+
+
+def zip_name_problems(info):
+    name = info.filename
+    shown = printable(name)
+    hits = []
+    if DOUBLE_NAME.search(name):
+        hits.append(hit("SUSPICIOUS", f"In zip, {shown}: program disguised with a double extension", "file.double-extension", 45, "T1036.007"))
+    if any(c in name for c in HIDING_CHARACTERS):
+        hits.append(hit("SUSPICIOUS", f"In zip, {shown}: name hides its real type with a right-to-left character", "file.rtlo", 50, "T1036.002"))
+    if name.startswith(("/", "\\")) or re.match(r"[A-Za-z]:", name) or ".." in re.split(r"[\\/]", name):
+        hits.append(hit("SUSPICIOUS", f"In zip, {shown}: path leads outside the folder it is unpacked into (zip-slip)", "zip.slip", 30, "CWE-22"))
+    return hits
+
+
+def read_zip(data):
+    """Return (members, problems). members: [(name, content or None, [Findings about that member])].
+    Reads in memory only; nothing is written to disk. Sizes are checked before anything is unpacked.
+    shortcut: 7z, rar and tar are not opened (no standard-library reader); add readers one by one."""
+    members, problems, unpacked = [], [], 0
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
-            members = archive.infolist()
-            if len(members) > MAX_MEMBERS:
-                hits.append(warn(f"Zip has {len(members)} files; only the first {MAX_MEMBERS} were checked"))
-            # shortcut: zips inside zips are not opened, add a depth limit before doing so
-            for member in members[:MAX_MEMBERS]:
-                name = "".join(c if c.isprintable() else "?" for c in member.filename)[-60:]
-                if DOUBLE_NAME.search(member.filename):
-                    hits.append(warn(f"In zip, {name}: program disguised with a double extension"))
-                if member.flag_bits & 1:
-                    hits.append(warn(f"In zip, {name}: password protected, cannot be checked"))
+            infos = archive.infolist()
+            if len(infos) > MAX_MEMBERS:
+                problems.append(hit("SUSPICIOUS", f"Zip has {len(infos)} files; only the first {MAX_MEMBERS} were checked", "zip.many-files", 5))
+            for info in infos[:MAX_MEMBERS]:
+                shown = printable(info.filename)
+                notes = zip_name_problems(info)
+                content = None
+                if info.is_dir():
                     continue
-                unpacked += member.file_size
-                if member.file_size > MAX_MEMBER_BYTES or unpacked > MAX_UNPACKED_BYTES:
-                    hits.append(warn(f"In zip, {name}: too large to check"))
-                    continue
-                try:
-                    content = archive.read(member)
-                except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, NotImplementedError, OSError, EOFError):
-                    hits.append(warn(f"In zip, {name}: damaged, cannot be checked"))
-                    continue
-                inside = find_malware(content) + (check_program(content) if content[:2] == b"MZ" else [])
-                hits += [(0, label, f"In zip, {name}: {advice}") for _, label, advice in inside]
-    except (zipfile.BadZipFile, NotImplementedError, ValueError):
-        hits.append(warn("Damaged zip, contents not checked"))
-    return hits
-
-
-def check_file(path, data):
-    """Return (position, label, advice) for problems with the file itself."""
-    path = Path(path)
-    hits = []
-    if DOUBLE_NAME.search(path.name):
-        hits.append(warn("Program disguised with a double extension"))
-    if data[:2] == b"MZ":
-        if path.suffix.lower() not in PROGRAMS:
-            hits.append(warn(f"Windows program disguised as a {path.suffix or 'file with no extension'}"))
-        hits += check_program(data)
-    elif data[:4] == b"PK\x03\x04":
-        hits += check_zip(data)
-    return hits
+                if info.flag_bits & 1:
+                    notes.append(hit("SUSPICIOUS", f"In zip, {shown}: password protected, contents not checked", "zip.encrypted", 20, "T1027.013"))
+                elif info.file_size > 10_000_000 and info.file_size > BOMB_RATIO * max(info.compress_size, 1):
+                    notes.append(hit("SUSPICIOUS", f"In zip, {shown}: shrinks {info.file_size // max(info.compress_size, 1)} times, a zip bomb pattern", "zip.bomb", 30, "T1499"))
+                elif info.file_size > MAX_MEMBER_BYTES or unpacked + info.file_size > MAX_UNPACKED_BYTES:
+                    notes.append(hit("SUSPICIOUS", f"In zip, {shown}: too large to check", "zip.too-large", 5))
+                else:
+                    unpacked += info.file_size
+                    try:
+                        with archive.open(info) as stream:
+                            content = stream.read(MAX_MEMBER_BYTES + 1)[:MAX_MEMBER_BYTES]
+                    except (zipfile.BadZipFile, zlib.error, lzma.LZMAError, NotImplementedError, RuntimeError, OSError, EOFError, ValueError):
+                        notes.append(hit("SUSPICIOUS", f"In zip, {shown}: damaged, contents not checked", "zip.damaged", 10))
+                members.append((info.filename, content, notes))
+    except (zipfile.BadZipFile, NotImplementedError, ValueError, OSError, EOFError):
+        problems.append(hit("SUSPICIOUS", "Damaged zip, contents not checked", "zip.damaged", 10))
+    return members, problems

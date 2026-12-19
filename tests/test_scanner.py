@@ -1,163 +1,158 @@
-"""Run with: python -m unittest discover -s tests"""
+"""Whole-file behaviour: sample files, reading from disk, line numbers, the answer-key challenge."""
 import contextlib
-import hashlib
 import io
-import struct
+import os
 import tempfile
 import unittest
-import zipfile
 from unittest import mock
 from pathlib import Path
 
-from harvest.detectors import malware as malware_rules
-from harvest.detectors.file_structure import check_file
-from harvest.detectors.malware import add_fingerprints, find_malware
-from harvest.scanner import main, read_file, recommend, safe, scan_source
+import helpers  # noqa: F401  (puts tools/ on the path)
+import challenge
+from harvest import scanner
+
+SAMPLES = Path(__file__).parents[1] / "samples"
 
 
-def labels(source):
-    return [label for _, label, _ in scan_source(source)]
+def lines_and_rules(report):
+    return [(f.line, f.rule) for f in report.findings]
 
 
-def run(target):
-    out = io.StringIO()
-    with contextlib.redirect_stdout(out):
-        main(target)
-    return out.getvalue()
-
-
-class Rules(unittest.TestCase):
-    def test_flagged(self):
-        weak = [
-            "import hashlib\nhashlib.md5(b'x')",
-            "from hashlib import md5\nmd5(b'x')",
-            "import hashlib as h\nh.sha1(b'x')",
-            "import hashlib\nhashlib.new('SHA-1')",
-            "from Crypto.Cipher import DES\nDES.new(k)",
-            "from Crypto.Cipher import DES3\nDES3.new(k)",
-            "rsa.generate_private_key(public_exponent=65537, key_size=1024)",
-            "RSA.generate(1024)",
-        ]
-        quantum = [
-            "rsa.generate_private_key(65537, 4096)",
-            "from Crypto.PublicKey import ECC\nECC.generate(curve='P-256')",
-            "ed25519.Ed25519PrivateKey.generate()",
-            "x25519.X25519PrivateKey.generate()",
-            "dh.generate_parameters(generator=2, key_size=2048)",
-        ]
-        for source in weak:
-            self.assertEqual(labels(source), ["WEAK NOW"], source)
-        for source in quantum:
-            self.assertEqual(labels(source), ["QUANTUM RISK"], source)
-
-    def test_secrets(self):
-        for source in ['API_KEY: str = "a"', 'f(password="a")', 'd = {"password": "a"}',
-                       'SECRET = b"a"', 'c["token"] = "a"', 'self.SECRET_KEY = "a"']:
-            self.assertEqual(labels(source), ["WEAK NOW"], source)
-
-    def test_not_flagged(self):
-        for source in ['token_url = "https://x"', 'password_field = "password"', 'password = ""',
-                       "import hashlib\nhashlib.md5(b'x', usedforsecurity=False)"]:
-            self.assertEqual(labels(source), [], source)
-
-    def test_strong(self):
-        for source in ["import hashlib\nhashlib.sha256(b'x')", "import hashlib\nhashlib.new('sha512')",
-                       "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\nAESGCM(k)",
-                       "from Crypto.Cipher import AES\nAES.new(k, AES.MODE_GCM)"]:
-            self.assertEqual(labels(source), ["STRONG"], source)
-
-    def test_malware(self):
-        inject = b"VirtualAllocEx WriteProcessMemory CreateRemoteThread"
-        self.assertEqual([h[1] for h in find_malware(inject)], ["SUSPICIOUS"])
-        self.assertEqual(find_malware(b"CreateRemoteThread"), [])
-        fingerprint = hashlib.sha256(b"harmless").hexdigest()
-        self.assertEqual([h[1] for h in find_malware(b"harmless\r\n", {fingerprint})], ["KNOWN MALWARE"])
-
-    def test_learns_fingerprints(self):
-        fingerprint = hashlib.sha256(b"learn me").hexdigest()
-        with tempfile.TemporaryDirectory() as folder:
-            with mock.patch.object(malware_rules, "LIST", Path(folder, "bad.txt")):
-                malware_rules.known_bad.cache_clear()
-                self.assertEqual(add_fingerprints(f"name,{fingerprint.upper()},x"), 1)
-                self.assertEqual(add_fingerprints(fingerprint), 0)
-                self.assertEqual([h[1] for h in find_malware(b"learn me")], ["KNOWN MALWARE"])
-        malware_rules.known_bad.cache_clear()
-
-    def test_recommend_most_urgent_first(self):
-        text = recommend([(1, "QUANTUM RISK", ""), (2, "SUSPICIOUS", "")])
-        self.assertLess(text.index("SUSPICIOUS"), text.index("QUANTUM RISK"))
-        self.assertIn("No action", recommend([(1, "STRONG", "")]))
-
-    def test_broken_python_still_checked_for_malware(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder, "a.py")
-            path.write_bytes(b"(\r\nvssadmin delete shadows")
-            _, findings, status = read_file(path)
-            self.assertEqual([(f[0], f[1]) for f in findings], [(2, "SUSPICIOUS")])
-            self.assertIn("NOT SCANNED", status)
-
-    def test_sample_file(self):
-        sample = Path(__file__).parents[1] / "samples" / "weak_sample.py"
-        self.assertEqual([f[0] for f in scan_source(sample.read_bytes())], [5, 6, 7, 8, 9, 10])
-
-
-class Files(unittest.TestCase):
-    def test_wrong_path_stops(self):
-        with self.assertRaises(SystemExit):
-            run("no-such-folder")
-
-    def test_bad_file_and_library_folder(self):
-        with tempfile.TemporaryDirectory() as folder:
-            Path(folder, ".venv").mkdir()
-            Path(folder, ".venv", "lib.py").write_text("password = 'a'")
-            Path(folder, "deep.py").write_text("x=" + "-" * 100_000 + "1")
-            Path(folder, "ok.py").write_text("password = 'a'")
-            self.assertIn("1 finding(s) in 1 file(s), 1 skipped", run(folder))
-
-    def test_read_file_for_app(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder, "a.py")
-            path.write_bytes(b"x = 1\r\npassword = 'a'\r\n")
-            self.assertEqual([f[0] for f in read_file(path)[1]], [2])
-            path.write_bytes(b"\x00\x8f not python")
-            self.assertIn("NOT SCANNED", read_file(path)[2])
+class Samples(unittest.TestCase):
+    def test_python_sample(self):
+        report = scanner.read_file(SAMPLES / "weak_sample.py")
+        self.assertEqual([line for line, _ in lines_and_rules(report)], [5, 6, 7, 8, 9, 10])
 
     def test_other_file_types(self):
+        expected = {"weak_sample.dll": ["crypto.md5", "crypto.ec"], "weak_sample.exe": ["crypto.sha1", "crypto.weak-cipher", "crypto.rsa"],
+                    "weak_sample.js": ["crypto.md5"], "weak_sample.pem": ["crypto.private-key"]}
+        for name, rules in expected.items():
+            self.assertEqual([r for _, r in lines_and_rules(scanner.read_file(SAMPLES / name))], rules, name)
+
+    def test_binary_view_shows_matches_with_offsets(self):
+        report = scanner.read_file(SAMPLES / "weak_sample.dll")
+        self.assertIn("0x", report.code)
+        self.assertIn("MD5CryptoServiceProvider", report.code.split("\n")[report.findings[0].line - 1])
+
+
+class Reading(unittest.TestCase):
+    def test_line_numbers_match_the_shown_text_for_every_line_ending(self):
+        for ending in (b"\n", b"\r\n", b"\r"):
+            report = scanner.analyze("a.py", b"x = 1" + ending + b"y = 2" + ending + b"password = 'a'" + ending)
+            self.assertEqual([f.line for f in report.findings], [3], ending)
+            self.assertEqual(report.code.split("\n")[2], "password = 'a'")
+
+    def test_byte_order_marks(self):
+        self.assertEqual([f.line for f in scanner.analyze("a.py", b"\xef\xbb\xbfx = 1\npassword = 'a'\n").findings], [2])
+        self.assertEqual([f.line for f in scanner.analyze("a.py", "x = 1\npassword = 'a'\n".encode("utf-16")).findings], [2])
+
+    def test_broken_python_still_checked_for_malware_and_secrets(self):
+        report = scanner.analyze("a.py", b"(\r\nvssadmin delete shadows\nAKIAIOSFODNN7EXAMPLE")
+        self.assertEqual(lines_and_rules(report), [(2, "malware.ransom-backup-delete"), (3, "secret.aws-key")])
+        self.assertTrue(any("NOT read" in n for n in report.notes))
+
+    def test_secrets_in_comments_still_count(self):
+        self.assertEqual(lines_and_rules(scanner.analyze("a.py", b"# key AKIAIOSFODNN7EXAMPLE\n")), [(1, "secret.aws-key")])
+
+    def test_languages(self):
+        cases = {"a.js": b"db.query('select * from t where id=' + id);", "a.java": b'MessageDigest.getInstance("MD5");',
+                 "a.php": b"include($_GET['p']);", "a.c": b"strcpy(a, b);", "a.go": b"tls.Config{InsecureSkipVerify: true}",
+                 "a.sh": b"curl -k https://x", "a.cs": b"var h = SHA1.Create();", "a.env": b"DB_PASSWORD=hunter22x\n"}
+        for name, data in cases.items():
+            self.assertTrue(scanner.analyze(name, data).findings, name)
+
+    def test_post_quantum_use_is_shown_as_good(self):
+        report = scanner.analyze("a.java", b'KeyPairGenerator.getInstance("ML-DSA-65");')
+        self.assertEqual([f.label for f in report.findings], ["STRONG"])
+        self.assertEqual(scanner.analyze("a.py", b"import oqs\n").findings[0].rule, "py.post-quantum")
+
+    def test_certificates_for_the_quantum_inventory(self):
+        import base64
+        rsa_sha1 = b"\x30\x82\x01\x00" + bytes.fromhex("06092a864886f70d010105") + bytes.fromhex("06092a864886f70d010101")
+        pem = b"-----BEGIN CERTIFICATE-----\n" + base64.b64encode(rsa_sha1) + b"\n-----END CERTIFICATE-----\n"
+        self.assertEqual(sorted(f.rule for f in scanner.analyze("site.pem", pem).findings), ["cert.rsa-key", "cert.sha1-rsa"])
+        self.assertEqual(sorted(f.rule for f in scanner.analyze("site.der", rsa_sha1).findings), ["cert.rsa-key", "cert.sha1-rsa"])
+
+    def test_read_file_errors(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder, "a.dll")
-            path.write_bytes(b"MZ\x00\x00..MD5CryptoServiceProvider\x00RSACryptoServiceProvider")
-            code, findings, _ = read_file(path)
-            self.assertEqual([f[1] for f in findings], ["WEAK NOW", "QUANTUM RISK"])
-            self.assertIn("0x", code)
-            path = Path(folder, "a.pem")
-            path.write_bytes(b"x\r\n-----BEGIN RSA PRIVATE KEY-----\r\n")
-            self.assertEqual([f[0] for f in read_file(path)[1]], [2])
-            self.assertIn("1 finding(s) in 1 file(s)", run(str(path)))
+            self.assertIn("Not a file", scanner.read_file(folder).error)
+            self.assertIn("Not a file", scanner.read_file(Path(folder, "missing")).error)
+            path = Path(folder, "a.py")
+            with open(path, "wb") as file:
+                file.truncate(3_000_000)
+            self.assertIn("larger than 2 MB", scanner.read_file(path).error)
 
-    def test_disguised_and_packed_programs(self):
-        section = struct.pack("<8sIIIIIIHHI", b"UPX0", 0, 0, 0, 0, 0, 0, 0, 0, 0xE0000000)
-        header = b"MZ" + bytes(58) + struct.pack("<I", 64)
-        program = header + b"PE\0\0" + struct.pack("<HHIIIHH", 0, 1, 0, 0, 0, 0, 0) + section
-        advice = [hit[2] for hit in check_file("photo.jpg", program)]
-        self.assertEqual(len(advice), 3, advice)  # disguised, UPX, rewrites itself
-        self.assertEqual(check_file("app.exe", header), [])
-        self.assertTrue(check_file("invoice.pdf.exe", b"x"))
-        self.assertIn("malformed", check_file("a.exe", program[:-10])[0][2])
+    def test_status_line(self):
+        self.assertEqual(scanner.status_line(scanner.analyze("a.py", b"password = 'a'\nimport hashlib\nhashlib.sha256(b'x')")), "1 problem(s), 1 good.")
 
-    def test_looks_inside_zip(self):
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.writestr("notes.txt", "vssadmin delete shadows")
-        hits = check_file("a.zip", buffer.getvalue())
-        self.assertEqual([h[1] for h in hits], ["SUSPICIOUS"])
-        self.assertIn("notes.txt", hits[0][2])
-        self.assertTrue(check_file("a.zip", b"PK\x03\x04broken"))
 
-    def test_two_byte_text(self):
-        self.assertTrue(find_malware("vssadmin delete shadows".encode("utf-16-le")))
+class AnswerKey(unittest.TestCase):
+    def test_challenge_files(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            found, expected, false_alarms = challenge.main()
+        self.assertEqual(found, expected)
+        self.assertLessEqual(false_alarms, 1)  # the textbook that quotes API names
 
-    def test_control_characters(self):
-        self.assertEqual(safe("a\x1b[2Jb"), "a\\x1b[2Jb")
+
+class TrojanSource(unittest.TestCase):
+    def test_hidden_direction_characters_in_code_are_flagged_on_their_line(self):
+        code = "x = 1\n# fine\nlevel = 'user\u202e \u2066'\n".encode()
+        found = [f for f in scanner.analyze("a.py", code).findings if f.rule == "malware.trojan-source"]
+        self.assertEqual([f.line for f in found], [3])
+        c_style = scanner.analyze("a.c", "/* \u202e */ int x;\n".encode())  # inside a comment is exactly where the trick hides
+        self.assertIn("malware.trojan-source", [f.rule for f in c_style.findings])
+
+    def test_ordinary_right_to_left_text_and_other_files_are_not_flagged(self):
+        self.assertFalse([f for f in scanner.analyze("a.py", "print('shalom \u05e9\u05dc\u05d5\u05dd')\n".encode()).findings if f.rule == "malware.trojan-source"])
+        self.assertFalse([f for f in scanner.analyze("a.txt", "a \u202e b".encode()).findings if f.rule == "malware.trojan-source"])
+
+
+class PhpCode(unittest.TestCase):
+    def rules_on(self, source, name="a.php"):
+        return [(f.line, f.rule) for f in scanner.analyze(name, source.encode()).findings]
+
+    def test_the_usual_php_holes_are_found_on_the_right_line(self):
+        found = self.rules_on('<?php\n$id = $_GET["id"];\nmysqli_query($db, "SELECT * FROM u WHERE id=" . $_GET["id"]);\n'
+                              'system("ping " . $_GET["h"]);\necho "Hi " . $_GET["n"];\ninclude($_GET["p"]);\n')
+        for expected in ((3, "vuln.php-sql-injection"), (4, "vuln.php-command-injection"), (5, "vuln.php-xss"), (6, "vuln.file-include")):
+            self.assertIn(expected, found)
+
+    def test_web_shells_are_malware_even_with_an_odd_extension(self):
+        for name in ("shell.php", "up.php5", "x.phtml", "y.pht"):
+            self.assertIn((1, "malware.webshell"), self.rules_on("<?php @eval($_POST['k']); ?>", name))
+
+    def test_safe_php_is_quiet(self):
+        safe = '<?php\n$s = $db->prepare("SELECT * FROM u WHERE id = ?");\n$s->execute([$_GET["id"]]);\necho htmlspecialchars($_GET["n"]);\n'
+        self.assertEqual([r for r in self.rules_on(safe) if r[1].startswith(("vuln.php", "malware"))], [])
+        self.assertEqual(self.rules_on("<?php // eval($_POST['x']) in a comment is still hidden-code worth a look\n"), [(1, "malware.webshell")])
+
+
+class Robustness(unittest.TestCase):
+    def test_a_bug_on_one_file_is_reported_and_the_scan_goes_on(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.py").write_text("x = 1\n")
+            (Path(folder) / "b.py").write_text("x = 2\n")
+            real = scanner.analyze
+            calls = []
+
+            def flaky(path, data, *args, **kwargs):
+                calls.append(path)
+                if len(calls) == 1:
+                    raise KeyError("boom")
+                return real(path, data, *args, **kwargs)
+
+            with mock.patch.object(scanner, "analyze", flaky):
+                reports = [scanner.read_file(p) for p in scanner.walk(folder)]
+        self.assertEqual(len(reports), 2)
+        self.assertIn("internal error (KeyError)", reports[0].error)
+        self.assertEqual(reports[1].error, "")
+
+    def test_a_folder_reached_twice_is_scanned_once(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "a.py").write_text("x = 1\n")
+            walked = list(os.walk(folder))
+            with mock.patch.object(scanner.os, "walk", lambda *a, **k: iter(walked + walked)):
+                self.assertEqual(len(list(scanner.walk(folder))), 1)
 
 
 if __name__ == "__main__":

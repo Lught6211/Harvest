@@ -1,37 +1,103 @@
 # Harvest
 
-Finds weak and quantum-risk cryptography in code, with basic malware checks.
-It reads files and never runs them. It is not an antivirus.
+Checks files and folders for **weak or quantum-vulnerable cryptography**, **insecure code** and **malware**.
+It reads files and never runs them. It never writes them to disk and never uses the network.
 
-## Set up (once)
+> Harvest is not an antivirus. It finds warning signs and says why. Keep your antivirus on, and treat
+> "nothing found" as "nothing found", not as "safe".
 
-    python -m pip install -e ".[dev]"
+## What it checks
+
+| Area | How |
+|---|---|
+| Cryptography | Python is read by structure (aliases, constants, modes, key sizes, IVs, salts, iteration counts, post-quantum libraries). Other languages are checked by tested text rules. |
+| Quantum risk | RSA, ECC, DH and similar are marked "quantum risk" (safe today, broken by a future quantum computer). ML-KEM and ML-DSA count as good. Certificates are read for their key and hash type. |
+| Insecure code | Python: `eval`/`exec`, shell calls, `pickle`, `yaml.load`, SQL built from strings, TLS checks turned off, weak randomness for secrets, unsafe temp files and more. Other languages: injection, weak TLS, hard-coded secrets and more. |
+| Hidden characters | Text-direction tricks in source code ("Trojan Source") are flagged, and every hidden character is shown as ‹U+XXXX› in the window. |
+| Programs (.exe, .dll) | Real PE parsing: sections, imports, import hash, entry point, packers, overlay, entropy. Windows API names count more when the program really imports them. |
+| Malware behaviour | 75+ rules mapped to MITRE ATT&CK (injection, ransomware, credential theft, persistence, defence evasion, downloaders and more). A 0 to 100 risk score adds up independent signs. |
+| Disguise | Double extensions, reversed-text file names, wrong extensions. Programs hidden inside other files (plain, XOR, base64, hex) and inside zip files are unpacked in memory and checked. |
+| Known bad | SHA-256 and import-hash (family) fingerprints that you or a list taught it. The EICAR test file is recognised. |
 
 ## Use
 
-    python -m harvest                      # window
-    python -m harvest.scanner <path>       # command line
+    python -m pip install -e ".[dev]"      # once
+    python -m harvest                       # the window: drop a file or folder on it
+    python -m harvest.cli <path>            # command line (also: `harvest <path>` after installing)
+
+Command line options: `--format text|json|sarif`, `-o file`, `--fail-on malware|weak|quantum` (exit code 1, for CI), `--version`.
+
+### In GitHub (code scanning)
+
+```yaml
+name: Harvest
+on: [push, pull_request]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    permissions: { contents: read, security-events: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: pip install git+https://github.com/Lught6211/Harvest.git
+      - run: harvest . --format sarif -o harvest.sarif --fail-on weak
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with: { sarif_file: harvest.sarif }
+```
+
+(This example has not been run. Check it on a test repository first.)
+
+## Teaching it
+
+1. Open a file you are sure is malware and click **Mark as malware**. Harvest saves its SHA-256, its import
+   family fingerprint (only when the program has at least 10 imports) and facts about it (never the file).
+2. **Import fingerprints** adds a list of SHA-256 values from a text or CSV file.
+3. **AI helper** (optional, a person stays in charge):
+
+        python -m harvest.learn propose                # writes a prompt you can paste into any AI chat
+        python -m harvest.learn import-reply answer.json
+        python -m harvest.learn list
+        python -m harvest.learn approve <id>
+
+   `propose --online` sends the prompt to the Anthropic API itself (set `ANTHROPIC_API_KEY`; it asks first).
+   What is sent: hashes, import names and a few short readable strings. User names, passwords, tokens and
+   URL logins are removed first, but **read the prompt before you send it**.
+   An AI answer is treated as untrusted data. Each proposed rule must match its own examples, must not match
+   ordinary text, must not be slow, and must not fire on common system files. It is saved as *pending* and does
+   nothing until you run `approve`. The window and the scanner never use the network.
 
 ## Test and build
 
     python -m unittest discover -s tests
-    python tools/make_samples.py                        # recreate sample files
-    python tools/challenge.py                           # score against hard samples
-    scripts\build.bat                                   # build dist\Harvest.exe
+    python tools/make_samples.py     # harmless sample files
+    python tools/challenge.py        # score against harder samples
+    scripts\build.bat                # tests, then dist\Harvest.exe (Windows)
 
 ## Layout
 
     src/harvest/
-        app.py          window
-        scanner.py      reads files, combines results, command line
-        detectors/      crypto, hardcoded_secrets, signatures, malware, file_structure
-    tests/              automatic tests
-    tools/              sample generator and challenge score
-    samples/            harmless test files
-    scripts/            build script
+        app.py, view.py       window, and the window's logic without Tk
+        cli.py, report.py     command line; JSON and SARIF output
+        scanner.py            reads one file, runs every check, builds the report
+        rules.py, rulebook.py rule engine, and the built-in rules (each has examples that tests check)
+        learn.py              marking malware, AI helper, rule approval
+        detectors/            crypto, python_risks, pe, deobfuscate, file_structure, certs, malware, hardcoded_secrets
+    tests/  tools/  samples/  scripts/
+
+To add a rule, add a `rule(...)` with a `hit` and a `miss` example in `rulebook.py` and run the tests.
 
 ## Limits
 
-- Python files are read by structure; other files are searched for known names.
-- No finding does not prove a file is safe.
-# Harvest
+- Weights behind the risk score are hand-set estimates, not measured on a large set of real files.
+  Use the number to decide what to look at first, not as proof.
+- Not checked: .NET code (only names are read), macro code inside Office files (only its presence), multi-byte XOR keys,
+  7z, rar and tar archives, certificate validity, delay-load imports. Languages other than Python get text rules only.
+- No dependency or CVE database: it does not know which library versions are vulnerable.
+- Files over 20 MB (2 MB for Python) are skipped and listed as skipped.
+- The window was written without a screen to test on; the logic is tested, the look is not.
+
+## License
+
+MIT. See `LICENSE`.
