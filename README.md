@@ -13,9 +13,13 @@ It reads files and never runs them. It never writes them to disk and never uses 
 | Cryptography | Python is read by structure (aliases, constants, modes, key sizes, IVs, salts, iteration counts, post-quantum libraries). Other languages are checked by tested text rules. |
 | Quantum risk | RSA, ECC, DH and similar are marked "quantum risk" (safe today, broken by a future quantum computer). ML-KEM and ML-DSA count as good. Certificates are read for their key and hash type. |
 | Insecure code | Python: `eval`/`exec`, shell calls, `pickle`, `yaml.load`, SQL built from strings, TLS checks turned off, weak randomness for secrets, unsafe temp files and more. Other languages: injection, weak TLS, hard-coded secrets and more. |
+| Input to danger | Python (inside one function) and JavaScript (inside one file): web request data, network data, typed input and command-line arguments are followed to shell commands, `eval`, SQL text, file paths, `pickle`, outgoing requests, templates and redirects. Values cleaned by `int()`, `shlex.quote`, `basename`, `escape` and similar are dropped. A value passed to another function is not followed. |
 | Hidden characters | Text-direction tricks in source code ("Trojan Source") are flagged, and every hidden character is shown as ‹U+XXXX› in the window. |
 | Programs (.exe, .dll) | Real PE parsing: sections, imports, import hash, entry point, packers, overlay, entropy. Windows API names count more when the program really imports them. |
 | Malware behaviour | 75+ rules mapped to MITRE ATT&CK (injection, ransomware, credential theft, persistence, defence evasion, downloaders and more). A 0 to 100 risk score adds up independent signs. |
+| Libraries with known flaws | Exact versions in `requirements.txt`, `package-lock.json`, `package.json`, `Pipfile.lock`, `poetry.lock`, `Cargo.lock` and `go.mod` are looked up in an offline copy of the OSV database. Known-malicious packages show as known malware. Build the database once with `python -m harvest.learn update-advisories` (the only step that uses the network). |
+| Office macros | The VBA code is read out of old Office files and `vbaProject.bin` (also inside .docx/.xlsm), shown in the window and checked: auto-run, launching programs, downloads, PowerShell, character-by-character obfuscation, shellcode APIs. |
+| .NET programs | Names and text constants are read from the metadata and checked (loaders, download-and-run, AMSI bypass, obfuscators). The code itself is not decompiled. |
 | Disguise | Double extensions, reversed-text file names, wrong extensions. Programs hidden inside other files (plain, XOR, base64, hex) and inside zip files are unpacked in memory and checked. |
 | Known bad | SHA-256 and import-hash (family) fingerprints that you or a list taught it. The EICAR test file is recognised. |
 
@@ -99,13 +103,18 @@ To add a rule, add a `rule(...)` with a `hit` and a `miss` example in `rulebook.
    A YARA match is reported as *suspicious* with a hand-set weight (the rule's `score`, kept between 15 and 60).
    Only use rule files you trust: they are matched, never run, but a badly written rule can still raise false alarms.
 
+## Speed
+
+Results are remembered by file content, name and a fingerprint of Harvest's code, rules, YARA files and advisory database, so scanning an unchanged folder again is fast. Any change to those throws every remembered result away. Turn it off with the environment variable `HARVEST_NO_CACHE=1`. The cache lives in the `cache` folder next to the other Harvest data.
+Big YARA sets are the slow part: each rule is tried on each file, with a 30-second budget per file.
+
 ## Limits
 
 - Weights behind the risk score are hand-set estimates, not measured on a large set of real files.
   Use the number to decide what to look at first, not as proof.
-- Not checked: .NET code (only names are read), macro code inside Office files (only its presence), multi-byte XOR keys,
+- Not checked: .NET code (names and text constants only, no decompiling), macros in the newer encrypted or p-code-only form, multi-byte XOR keys,
   7z, rar and tar archives, certificate validity, delay-load imports. Languages other than Python get text rules only. YARA support is a subset (see above).
-- No dependency or CVE database: it does not know which library versions are vulnerable.
+- Dependency checks need the offline database (`update-advisories`) and an exact version. Ranges such as `^1.2.0`, and files such as `yarn.lock`, `pom.xml` and `Gemfile.lock`, are not read. The database download code has not been tried against the live server.
 - Files over 20 MB (2 MB for Python) are skipped and listed as skipped.
 - The window was written without a screen to test on; the logic is tested, the look is not.
 

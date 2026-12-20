@@ -53,6 +53,7 @@ class Pe:
     signature_size: int = 0
     damaged: str = ""
     managed: bool = False                           # .NET: the real code is not in the import table
+    clr: tuple = (0, 0)                             # .NET header (rva, size)
 
     @property
     def names(self):
@@ -129,6 +130,8 @@ def _parse(data, start, pe):
     if len(directories) > 1 and directories[1][0]:
         _imports(data, pe, directories[1][0], is64)
     pe.managed = "mscoree.dll" in {d.lower() for d in pe.imports}
+    if len(directories) > 14 and directories[14][0]:
+        pe.clr = directories[14]
 
 
 def rva_to_offset(pe, rva):

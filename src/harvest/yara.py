@@ -6,6 +6,7 @@ ascii and fullword; conditions with and / or / not, comparisons, filesize, uint8
 (modules such as pe, xor or base64 strings, for loops, private or global rules) is skipped and listed,
 never silently ignored. A rule that fires is SUSPICIOUS: a reason to look closer, not proof."""
 import re
+import time
 from functools import lru_cache
 from pathlib import Path
 from typing import NamedTuple
@@ -14,13 +15,15 @@ from harvest.model import Finding
 from harvest.rules import HOME
 
 FOLDER = HOME / "yara"
-MAX_FILE_BYTES = 5_000_000
+MAX_FILE_BYTES = 5_000_000      # a rule file in the yara folder; import splits bigger sets into pieces this size
+MAX_IMPORT_BYTES = 100_000_000
 MAX_RULES = 20_000
 MAX_STRINGS = 200
 MAX_MATCHES = 1000       # matches counted per string
 JUMP_LIMIT = 512         # shortcut: an open hex jump [-] is capped at this many bytes; upgrade only if real rules need more
 MAX_TOTAL_JUMP = 1024
 DEFAULT_WEIGHT = 35
+SCAN_SECONDS = 30        # shortcut: per file and everything unpacked from it; a faster matcher would not need a budget
 SECTIONS = {"meta", "strings", "condition"}
 MODIFIERS = {"nocase", "wide", "ascii", "fullword", "private"}
 UNSUPPORTED_MODIFIERS = {"xor", "base64", "base64wide"}
@@ -48,6 +51,14 @@ class Token(NamedTuple):
     kind: str
     value: str
     start: int
+
+
+PATTERNS = {}
+
+
+def intern(pattern):
+    """One compiled pattern per distinct text, so a string that many rules share is searched once per file."""
+    return PATTERNS.setdefault((pattern.pattern, pattern.flags), pattern)
 
 
 class YaraRule(NamedTuple):
@@ -255,8 +266,8 @@ def parse_strings(lx):
             if word not in MODIFIERS:
                 raise ParseError(f"unknown modifier {word}")
             mods.add(word)
-        found[ident] = (compile_text(text_bytes(value), mods) if kind == "text"
-                        else compile_hex(value) if kind == "hex" else compile_regex(*value, mods))
+        found[ident] = intern(compile_text(text_bytes(value), mods) if kind == "text"
+                              else compile_hex(value) if kind == "hex" else compile_regex(*value, mods))
     return found
 
 
@@ -280,6 +291,21 @@ def parse_meta(lx):
 
 # ---- conditions ----
 
+HEAVY = {"str", "count", "at", "in", "of"}
+
+
+def cost(node):
+    """How much work a condition needs: string searches are costly, number checks are nearly free."""
+    if not isinstance(node, tuple):
+        return 0
+    return (10 if node[0] in HEAVY else 0) + sum(cost(part) for part in node[1:])
+
+
+def cheaper_first(kind, left, right):
+    """A and B, A or B: the same either way, so check the cheaper side first and skip the string searches when it decides."""
+    return (kind, right, left) if cost(right) < cost(left) else (kind, left, right)
+
+
 class Condition:
     def __init__(self, lx, strings):
         self.lx, self.strings = lx, strings
@@ -293,14 +319,14 @@ class Condition:
         left = self.conjunction()
         while self.lx.peek().value == "or" and self.lx.peek().kind == "id":
             self.lx.next()
-            left = ("or", left, self.conjunction())
+            left = cheaper_first("or", left, self.conjunction())
         return left
 
     def conjunction(self):
         left = self.negation()
         while self.lx.peek().value == "and" and self.lx.peek().kind == "id":
             self.lx.next()
-            left = ("and", left, self.negation())
+            left = cheaper_first("and", left, self.negation())
         return left
 
     def negation(self):
@@ -403,18 +429,21 @@ class Condition:
 class Matcher:
     """Finds each string at most once per file, and only when the condition asks."""
 
-    def __init__(self, data, strings):
-        self.data, self.strings, self.seen, self.where = data, strings, {}, {}
+    def __init__(self, data, strings, shared=None):
+        self.data, self.strings = data, strings
+        self.seen, self.where = shared if shared is not None else ({}, {})   # shared by every rule run on this file
 
     def found(self, ident):
-        if ident not in self.seen:
-            self.seen[ident] = self.strings[ident].search(self.data) is not None
-        return self.seen[ident]
+        pattern = self.strings[ident]
+        if pattern not in self.seen:
+            self.seen[pattern] = pattern.search(self.data) is not None
+        return self.seen[pattern]
 
     def offsets(self, ident):
-        if ident not in self.where:
-            self.where[ident] = [m.start() for _, m in zip(range(MAX_MATCHES), self.strings[ident].finditer(self.data))]
-        return self.where[ident]
+        pattern = self.strings[ident]
+        if pattern not in self.where:
+            self.where[pattern] = [m.start() for _, m in zip(range(MAX_MATCHES), pattern.finditer(self.data))]
+        return self.where[pattern]
 
 
 def number(node, m):
@@ -546,23 +575,29 @@ def parse(text):
     return rules, skipped, notes
 
 
-def matches(rule, data):
+def matches(rule, data, shared=None):
     try:
-        return bool(evaluate(rule.condition, Matcher(data, rule.strings)))
+        return bool(evaluate(rule.condition, Matcher(data, rule.strings, shared)))
     except (RecursionError, ArithmeticError):
         return False
 
 
-def run(rules, data):
-    """Findings for every rule that matches the bytes."""
-    return [Finding(1, "SUSPICIOUS", r.advice, f"yara.{r.name}"[:60], (), r.weight) for r in rules if matches(r, data)]
+def run(rules, data, seconds=SCAN_SECONDS):
+    """(findings, finished). Rules are tried until the time budget is used up; then the rest are left out."""
+    found, deadline, shared = [], time.monotonic() + seconds, ({}, {})
+    for count, r in enumerate(rules):
+        if count % 50 == 0 and time.monotonic() > deadline:
+            return found, False
+        if matches(r, data, shared):
+            found.append(Finding(1, "SUSPICIOUS", r.advice, f"yara.{r.name}"[:60], (), r.weight))
+    return found, True
 
 
-def read_rule_file(path):
+def read_rule_file(path, limit=MAX_FILE_BYTES):
     with open(path, "rb") as file:
-        raw = file.read(MAX_FILE_BYTES + 1)
-    if len(raw) > MAX_FILE_BYTES:
-        raise ValueError(f"larger than {MAX_FILE_BYTES // 1_000_000} MB")
+        raw = file.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"larger than {limit // 1_000_000} MB")
     return raw.decode("utf-8", "replace")
 
 

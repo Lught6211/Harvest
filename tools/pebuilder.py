@@ -39,7 +39,7 @@ def align(value, to):
 
 
 def build_pe(imports=None, code=b"\x90" * 32 + b"\xc3", extra=(), is_dll=False, is64=True, overlay=b"",
-             entry_section=0, entry_offset=0, entry_rva=None, signature=b"", stamp=0x60000000):
+             entry_section=0, entry_offset=0, entry_rva=None, signature=b"", stamp=0x60000000, clr=None):
     """imports: {"kernel32.dll": ["CreateFileA", ...]}. extra: [(name, data, flags[, virtual size])]."""
     sections = [[".text", code, CODE, None]]
     if imports:
@@ -77,6 +77,8 @@ def build_pe(imports=None, code=b"\x90" * 32 + b"\xc3", extra=(), is_dll=False, 
     directories = [(0, 0)] * 16
     if imports:
         directories[1] = (layout[1][5], len(layout[1][1]))
+    if clr:
+        directories[14] = clr  # (rva, size) of the .NET header
     body_end = max((ptr + align(len(data), 0x200) for _, data, _, _, ptr, _ in layout if data), default=0x400)
     if signature:
         directories[4] = (body_end + len(overlay), len(signature))

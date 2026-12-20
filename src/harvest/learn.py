@@ -16,10 +16,11 @@ import subprocess
 import sys
 import sysconfig
 import time
+import zipfile
 from pathlib import Path
 
 from harvest import rules as rule_engine
-from harvest import yara
+from harvest import advisories, yara
 from harvest.detectors.malware import add_fingerprints, add_imphash
 from harvest.detectors.util import Strings
 from harvest.rules import HOME, ID_FORMAT, check_rule_dict
@@ -162,6 +163,48 @@ def ask(prompt, api_key, model=DEFAULT_MODEL, opener=None):
     return "".join(block.get("text", "") for block in answer.get("content", []) if isinstance(block, dict))
 
 
+OSV_URL = "https://storage.googleapis.com/osv-vulnerabilities/{}/all.zip"
+MAX_DOWNLOAD = 600_000_000
+
+
+def download_advisories(ecosystem, target, opener=None):
+    """Save the OSV advisory zip of one ecosystem to `target`. The address is fixed; only the ecosystem name varies."""
+    import urllib.error  # imported here so that nothing but the learn commands can reach the network
+    import urllib.request
+    if ecosystem not in advisories.ECOSYSTEMS:
+        raise LearnError(f"Unknown ecosystem {ecosystem}")
+    opener = opener or urllib.request.urlopen
+    total = 0
+    try:
+        with opener(urllib.request.Request(OSV_URL.format(ecosystem)), timeout=120) as response, open(target, "wb") as out:
+            while chunk := response.read(1_000_000):
+                total += len(chunk)
+                if total > MAX_DOWNLOAD:
+                    raise LearnError(f"{ecosystem} download is larger than {MAX_DOWNLOAD // 1_000_000} MB; stopped")
+                out.write(chunk)
+    except urllib.error.HTTPError as error:
+        raise LearnError(f"{ecosystem}: the server refused the request (HTTP {error.code})") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as error:
+        raise LearnError(f"{ecosystem}: could not download ({type(error).__name__})") from None
+    return total
+
+
+def update_advisories(ecosystems, opener=None, folder=None):
+    """Download the advisory lists and build the local database. Returns {ecosystem: rows}."""
+    import tempfile
+    folder = Path(folder) if folder else advisories.FOLDER
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+        archives = {}
+        for eco in ecosystems:
+            archives[eco] = Path(scratch) / (re.sub(r"\W", "_", eco) + ".zip")
+            download_advisories(eco, archives[eco], opener)
+        try:
+            return advisories.build(archives, folder / "osv.sqlite")
+        except (OSError, ValueError, zipfile.BadZipFile) as error:
+            raise LearnError(f"Could not build the database: {type(error).__name__}") from None
+
+
 def parse_rules(text):
     """Pull the JSON array of rules out of an answer. Anything else in the answer is ignored."""
     start = text.find("[")
@@ -267,7 +310,7 @@ def import_yara(source, benign=None, folder=None):
     kept, skipped, noisy = 0, [], []
     for path in files:
         try:
-            rules, bad, _ = yara.parse(yara.read_rule_file(path))
+            rules, bad, _ = yara.parse(yara.read_rule_file(path, yara.MAX_IMPORT_BYTES))
         except (OSError, ValueError) as error:
             skipped.append((path.name, str(error)))
             continue
@@ -280,8 +323,18 @@ def import_yara(source, benign=None, folder=None):
                 good.append(r)
         if good:
             folder.mkdir(parents=True, exist_ok=True)
-            name = "imported_" + re.sub(r"[^A-Za-z0-9_-]", "_", path.stem)[:40] + ".yar"
-            (folder / name).write_text("\n\n".join(r.source for r in good) + "\n", encoding="utf-8")
+            stem = "imported_" + re.sub(r"[^A-Za-z0-9_-]", "_", path.stem)[:40]
+            for old in folder.glob(f"{stem}*.yar"):  # an earlier import of the same file is replaced
+                old.unlink()
+            pieces, size = [[]], 0
+            for r in good:                           # pieces stay small enough to load again
+                if size + len(r.source) > yara.MAX_FILE_BYTES // 2 and pieces[-1]:
+                    pieces.append([])
+                    size = 0
+                pieces[-1].append(r.source)
+                size += len(r.source) + 2
+            for number, piece in enumerate(pieces, 1):
+                (folder / f"{stem}_{number}.yar").write_text("\n\n".join(piece) + "\n", encoding="utf-8")
             kept += len(good)
     return kept, skipped, noisy
 
@@ -355,6 +408,9 @@ def main(argv=None, opener=None):
     reply.add_argument("file")
     yara_import = commands.add_parser("import-yara", help="use rules from a YARA rule file or folder (checked against ordinary files first)")
     yara_import.add_argument("path")
+    update = commands.add_parser("update-advisories", help="download known-vulnerability lists (OSV) so dependency files can be checked offline")
+    update.add_argument("--ecosystem", action="append", choices=advisories.ECOSYSTEMS, help="repeat to pick several; default is all four")
+    update.add_argument("--yes", action="store_true", help="do not ask before downloading")
     commands.add_parser("list", help="show pending rules")
     approving = commands.add_parser("approve", help="turn a pending rule on")
     approving.add_argument("id")
@@ -383,6 +439,14 @@ def main(argv=None, opener=None):
             items = parse_rules(ask(prompt, key, args.model, opener))
         elif args.command == "import-reply":
             items = parse_rules(Path(args.file).read_text(encoding="utf-8", errors="replace"))
+        elif args.command == "update-advisories":
+            chosen = args.ecosystem or list(advisories.ECOSYSTEMS)
+            if not args.yes and input(f"Download advisory lists for {', '.join(chosen)} from storage.googleapis.com? "
+                                      "Several hundred MB. [y/N] ").lower() != "y":
+                return 1
+            counts = update_advisories(chosen, opener)
+            print("Advisory database built: " + ", ".join(f"{eco} {n:,}" for eco, n in counts.items()) + f"\nFile: {advisories.database()}")
+            return 0
         elif args.command == "import-yara":
             kept, skipped, noisy = import_yara(args.path)
             print(f"Kept {kept:,} rules. Skipped {len(skipped):,} (unsupported features). Dropped {len(noisy):,} that matched ordinary files.")

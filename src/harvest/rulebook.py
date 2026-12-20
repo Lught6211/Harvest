@@ -335,4 +335,58 @@ MALWARE = [
          hit=["/OpenAction << /S /JavaScript /JS (x) >>"], miss=["/JavaScript"]),
 ]
 
-BUILTIN = VULNERABILITY + SECRETS + MALWARE
+# Rules for macro code read out of Office files (kind "macro") and for names inside .NET programs (kind "dotnet").
+MACROS = [
+    rule("macro.auto-run", SUSPICIOUS, "Macro runs by itself when the document opens",
+         r"(?i)\b(?:Auto_?Open|Auto_?Exec|Document_Open|Workbook_Open|Document_New|AutoClose|Auto_?Close)\b",
+         tags=("T1204.002", "T1059.005"), weight=15, kinds={"macro"},
+         hit=["Sub AutoOpen()"], miss=["Sub Calculate()"]),
+    rule("macro.auto-run-and-launch", SUSPICIOUS, "Macro starts by itself and starts other programs",
+         r"(?i)\b(?:Auto_?Open|Auto_?Exec|Document_Open|Workbook_Open|Document_New)\b",
+         r"(?i)\bShell\s*\(|WScript\.Shell|Shell\.Application|powershell|cmd(?:\.exe)?\s*/c|\.Run\b",
+         tags=("T1204.002", "T1059.005"), weight=50, kinds={"macro"},
+         hit=["Sub AutoOpen()\n Shell(\"calc\")"], miss=["Sub AutoOpen()\n x = 1"]),
+    rule("macro.download", SUSPICIOUS, "Macro downloads a file from the internet",
+         r"(?i)URLDownloadToFile|\bMSXML2\.(?:Server)?XMLHTTP|Microsoft\.XMLHTTP|WinHttp\.WinHttpRequest", r"(?i)ADODB\.Stream|SaveToFile|URLDownloadToFile|\bOpen\b.{0,40}\bFor\s+(?:Binary|Output)",
+         tags=("T1105", "T1059.005"), weight=45, kinds={"macro"}, near=2500,
+         hit=["Set h = CreateObject(\"MSXML2.XMLHTTP\")\nSet s = CreateObject(\"ADODB.Stream\")\ns.SaveToFile p"], miss=["Set h = CreateObject(\"MSXML2.XMLHTTP\")"]),
+    rule("macro.powershell", SUSPICIOUS, "Macro starts PowerShell with hiding or download options",
+         r"(?i)powershell", r"(?i)-(?:enc|e|w|windowstyle)\w*\s+\S|-nop\b|bypass|downloadstring|\biex\b|FromBase64String",
+         tags=("T1059.001",), weight=45, kinds={"macro"}, near=600,
+         hit=["Shell \"powershell -w hidden -enc AAAA\""], miss=["MsgBox \"powershell is a shell\""]),
+    rule("macro.chr-obfuscation", SUSPICIOUS, "Macro builds its text one character at a time to hide it",
+         r"(?i)(?:Chr[W$]?\s*\(\s*\d+\s*\)\s*&\s*){8,}", tags=("T1027",), weight=30, kinds={"macro"},
+         hit=["x = " + "Chr(65) & " * 9 + "Chr(66)"], miss=["x = Chr(65) & Chr(66)"]),
+    rule("macro.shellcode-api", SUSPICIOUS, "Macro declares Windows memory functions, a sign of shellcode",
+         r"(?i)Declare\s+(?:PtrSafe\s+)?Function\s+(?:VirtualAlloc|HeapAlloc)", r"(?i)Declare\s+(?:PtrSafe\s+)?(?:Function|Sub)\s+(?:RtlMoveMemory|CreateThread|EnumSystemLocales\w*|CallWindowProc\w*)",
+         tags=("T1055",), weight=55, kinds={"macro"}, near=3000,
+         hit=["Declare PtrSafe Function VirtualAlloc Lib \"kernel32\"\nDeclare PtrSafe Function CreateThread Lib \"kernel32\""],
+         miss=["Declare PtrSafe Function GetTickCount Lib \"kernel32\""]),
+    rule("macro.drops-file", SUSPICIOUS, "Macro writes a file into a user folder and runs something",
+         r"(?i)Environ\s*\(\s*[\"'](?:TEMP|TMP|APPDATA|USERPROFILE|PUBLIC)", r"(?i)\bShell\b|\.Run\b|\.Exec\b|ShellExecute",
+         tags=("T1204.002", "T1059.005"), weight=30, kinds={"macro"}, near=2500,
+         hit=["p = Environ(\"TEMP\") & \"\\a.exe\"\nShell p"], miss=["p = Environ(\"TEMP\")"]),
+]
+
+DOTNET = [
+    rule("dotnet.reflective-loader", SUSPICIOUS, ".NET program decodes or decrypts data and loads it as a new program",
+         r"(?m)^Assembly$", r"(?m)^(?:Load|LoadFrom)$", r"(?m)^(?:FromBase64String|CreateDecryptor|GZipStream|DeflateStream)$",
+         tags=("T1620", "T1027"), weight=45, kinds={"dotnet"},
+         hit=["Assembly\nLoad\nFromBase64String"], miss=["Assembly\nLoad"]),
+    rule("dotnet.download-and-run", SUSPICIOUS, ".NET program downloads data and starts a process",
+         r"(?m)^(?:DownloadString|DownloadData|DownloadFile)$", r"(?m)^Process$", r"(?m)^Start$",
+         tags=("T1105", "T1204"), weight=35, kinds={"dotnet"},
+         hit=["DownloadFile\nProcess\nStart"], miss=["DownloadFile\nProcess"]),
+    rule("dotnet.amsi-bypass", SUSPICIOUS, ".NET program refers to the Windows antimalware scan interface, often to switch it off",
+         r"(?i)AmsiScanBuffer|amsi\.dll|AmsiInitFailed", tags=("T1562.001",), weight=55, kinds={"dotnet"},
+         hit=["AmsiScanBuffer"], miss=["Amsterdam"]),
+    rule("dotnet.shellcode-runner", SUSPICIOUS, ".NET program allocates memory, copies code into it and runs it",
+         r"(?m)^(?:VirtualAlloc|VirtualAllocEx|VirtualProtect)$", r"(?m)^(?:CreateThread|GetDelegateForFunctionPointer)$", r"(?m)^Copy$",
+         tags=("T1055",), weight=55, kinds={"dotnet"},
+         hit=["VirtualAlloc\nCopy\nCreateThread"], miss=["VirtualAlloc\nCopy"]),
+    rule("dotnet.obfuscator", SUSPICIOUS, ".NET program was run through a code obfuscator, which hides what it does",
+         r"(?i)ConfuserEx|Confused by|Eazfuscator|SmartAssembly|\.NET Reactor|Dotfuscator|ObfuscatedByGoliath|Babel Obfuscator",
+         tags=("T1027.002",), weight=10, kinds={"dotnet"}, hit=["Confused by ConfuserEx"], miss=["Confusion matrix"]),
+]
+
+BUILTIN = VULNERABILITY + SECRETS + MALWARE + MACROS + DOTNET

@@ -3,7 +3,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from harvest import __version__
+from harvest import __version__, cache
 from harvest.detectors.util import printable
 from harvest.report import summary, to_json, to_sarif
 from harvest.scanner import read_file, walk
@@ -14,9 +14,9 @@ MALWARE_RISK = 50  # a risk score at or above this counts as malware for --fail-
 
 
 def scan(root, skip):
-    reports = []
+    reports, stamp = [], cache.stamp()
     for path in walk(root, skip):
-        report = read_file(path)
+        report = read_file(path, stamp)
         if report.error:
             skip(path, report.error)
         else:

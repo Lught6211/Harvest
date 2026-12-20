@@ -10,3 +10,6 @@ learned/
 rules/
 # harmless but alarming sample files; make them with tools/make_samples.py and tools/challenge.py
 samples/challenge/
+yara/
+cache/
+advisories/

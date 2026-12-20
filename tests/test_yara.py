@@ -160,7 +160,8 @@ class Files(unittest.TestCase):
         rules, skipped, _ = yara.parse(text)
         self.assertEqual((len(rules), len(skipped)), (3000, 0))
         data = b"x" * 1_000_000 + b"needle7xyz"
-        found = yara.run(rules, data)
+        found, finished = yara.run(rules, data)
+        self.assertTrue(finished)
         self.assertEqual([f.rule for f in found], ["yara.R7"])
         self.assertLess(time.time() - start, 20)
 
@@ -192,6 +193,13 @@ class Scanning(unittest.TestCase):
             z.writestr("inner.txt", "zq-demo-marker")
         report = scanner.analyze("a.zip", buffer.getvalue())
         self.assertTrue([f for f in report.findings if f.rule == "yara.Bad_Thing"])
+
+    def test_time_limit_stops_the_rules_and_says_so(self):
+        many = "\n".join(f'rule T{i} {{ strings: $a = "unlikely-{i}-text" condition: $a }}' for i in range(200))
+        (Path(self.dir.name) / "many.yar").write_text(many)
+        with mock.patch.object(yara, "SCAN_SECONDS", 0.0):
+            report = scanner.analyze("a.txt", b"hello zq-demo-marker")
+        self.assertTrue(any("time limit ran out" in n for n in report.notes))
 
     def test_changed_file_is_reread(self):
         (Path(self.dir.name) / "more.yara").write_text('rule Second { strings: $a = "other-marker" condition: $a }')
@@ -227,9 +235,76 @@ class Importing(unittest.TestCase):
     def test_unreadable_rule_file_is_skipped_not_fatal(self):
         from harvest import learn
         with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "big.yar").write_bytes(b" " * (yara.MAX_FILE_BYTES + 5))
-            kept, skipped, _ = learn.import_yara(tmp, benign=[], folder=Path(tmp) / "out")
+            Path(tmp, "big.yar").write_bytes(b" " * 50)
+            with mock.patch.object(yara, "MAX_IMPORT_BYTES", 10):
+                kept, skipped, _ = learn.import_yara(tmp, benign=[], folder=Path(tmp) / "out")
             self.assertEqual((kept, len(skipped)), (0, 1))
+
+    def test_a_set_bigger_than_one_rule_file_is_split_and_loads_back(self):
+        from harvest import learn
+        with tempfile.TemporaryDirectory() as tmp:
+            source, out = Path(tmp) / "big.yar", Path(tmp) / "out"
+            source.write_text("\n".join(f'rule R{i} {{ strings: $a = "marker-{i}-padding-{"x" * 200}" condition: $a }}' for i in range(300)))
+            with mock.patch.object(yara, "MAX_FILE_BYTES", 40_000):
+                self.assertLess(40_000, source.stat().st_size)
+                kept, _, _ = learn.import_yara(source, benign=[], folder=out)
+                self.assertEqual(kept, 300)
+                self.assertGreater(len(list(out.glob("*.yar"))), 1)
+                self.assertEqual(len(yara.load(out)[0]), 300)
+            learn.import_yara(source, benign=[], folder=out)  # importing again replaces, never doubles up
+            self.assertEqual(len(yara.load(out)[0]), 300)
+
+
+
+class Speed(unittest.TestCase):
+    def test_cheap_checks_run_before_string_searches(self):
+        rule = one('rule A { strings: $a = "needle" condition: $a and uint16(0) == 0x5A4D }')
+        self.assertEqual(rule.condition[1][0], "cmp")       # the header check was moved in front
+        data = b"needle" + b"x" * 100
+        searched = []
+        real = rule.strings["$a"]
+
+        class Spy:
+            pattern, flags = real.pattern, real.flags
+
+            def search(self, data):
+                searched.append(1)
+                return real.search(data)
+        spy = rule._replace(strings={"$a": Spy()})
+        self.assertFalse(yara.matches(spy, data))            # not MZ
+        self.assertEqual(searched, [])                       # so the string was never searched
+        self.assertTrue(yara.matches(spy, b"MZ" + data))
+        self.assertEqual(searched, [1])
+
+    def test_a_string_shared_by_many_rules_is_searched_once_per_file(self):
+        rules, _, _ = yara.parse("\n".join(f'rule S{i} {{ strings: $a = "shared-needle" condition: $a and filesize > {i} }}' for i in range(20)))
+        self.assertEqual(len({id(r.strings["$a"]) for r in rules}), 1)
+        calls = []
+        real = rules[0].strings["$a"]
+
+        class Spy:
+            pattern, flags = real.pattern, real.flags
+
+            def search(self, data):
+                calls.append(1)
+                return real.search(data)
+        spy = Spy()
+        swapped = [r._replace(strings={"$a": spy}) for r in rules]
+        found, _ = yara.run(swapped, b"has shared-needle in it " * 5)
+        self.assertEqual((len(found), len(calls)), (20, 1))
+
+    def test_reordering_never_changes_the_answer(self):
+        cases = {
+            "$a and filesize > 3": lambda d: b"needle" in d and len(d) > 3,
+            "filesize > 3 and $a": lambda d: b"needle" in d and len(d) > 3,
+            "$a or filesize > 100": lambda d: b"needle" in d or len(d) > 100,
+            "not $a and filesize < 10": lambda d: b"needle" not in d and len(d) < 10,
+            "#a >= 2 and uint8(0) == 120": lambda d: d.count(b"needle") >= 2 and d[:1] == b"x",
+            "uint8(0) == 120 or $a": lambda d: d[:1] == b"x" or b"needle" in d,
+        }
+        for cond, expected in cases.items():
+            for data in (b"xx needle needle", b"yy", b"x" * 200, b"", b"needle"):
+                self.assertEqual(hits(f'rule A {{ strings: $a = "needle" condition: {cond} }}', data), expected(data), (cond, data[:12]))
 
 
 if __name__ == "__main__":

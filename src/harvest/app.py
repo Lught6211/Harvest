@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 from harvest import learn, report as exports, view
 from harvest.detectors.malware import add_fingerprints
 from harvest.model import LEVELS, verdict
+from harvest import cache
 from harvest.scanner import read_file, status_line, walk
 
 try:  # optional, only needed for drag and drop: pip install tkinterdnd2
@@ -270,13 +271,13 @@ class App:
 
     def work(self, paths, generation):
         """Runs in a thread. It only reads files and queues results; widgets stay in the main thread."""
-        count = 0
+        count, stamp = 0, cache.stamp()
         try:
             for given in paths:
                 for path in walk(given):
                     if generation != self.generation:
                         return
-                    report = read_file(path)
+                    report = read_file(path, stamp)
                     report.code = view.prepare(report.code)  # also keeps memory small for big files
                     count += 1
                     self.results.put((generation, "report", report))

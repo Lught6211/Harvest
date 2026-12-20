@@ -4,11 +4,13 @@ import ast
 import hashlib
 import os
 import re
+import struct
+import time
 from pathlib import Path
 
 from harvest import rules as rule_engine
-from harvest import yara
-from harvest.detectors import certs, deobfuscate
+from harvest import advisories, cache, yara
+from harvest.detectors import certs, deobfuscate, dotnet, macros, taint
 from harvest.detectors import pe as pe_reader
 from harvest.detectors.crypto import find_crypto
 from harvest.detectors.file_structure import check_name, check_ole, read_zip, sniff
@@ -18,7 +20,7 @@ from harvest.detectors.pyast import Names
 from harvest.detectors.python_risks import find_risks
 from harvest.detectors.util import Strings, snippet
 from harvest.model import LEVELS, Finding, Report
-from harvest.rulebook import MALWARE, SECRETS, VULNERABILITY
+from harvest.rulebook import DOTNET, JS, MACROS, MALWARE, SECRETS, VULNERABILITY
 
 MAX_PYTHON_BYTES = 2_000_000
 MAX_BYTES = 20_000_000
@@ -28,6 +30,8 @@ MAX_HIDDEN_PIECES = 12
 MAX_ARCHIVE_BYTES = 100_000_000
 API_RULES = {r.id for r in MALWARE if r.api}
 API_RULE_LIST = [r for r in MALWARE if r.api]
+MAX_SHOWN_CONSTANTS = 300
+MAX_MACRO_LINES = 3000
 NOT_IMPORTED = 0.6   # a function name that is only text in the file counts for less than a real import
 SKIP_FOLDERS = {".git", ".hg", ".svn", ".venv", "venv", "node_modules", "site-packages", "__pycache__", ".tox", ".mypy_cache"}
 SKIP_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".ico", ".bmp", ".webp", ".mp3", ".mp4", ".mov", ".avi", ".mkv",
@@ -43,6 +47,7 @@ class Context:
     def __init__(self):
         self.custom, self.notes = rule_engine.load_approved()
         self.yara, yara_notes = yara.load()
+        self.yara_left, self.yara_cut = yara.SCAN_SECONDS, False
         self.notes += yara_notes
         self.hidden_left = MAX_HIDDEN_PIECES
         self.archive_bytes = 0
@@ -114,7 +119,10 @@ def scan_python(text, ctx, notes):
         return []
     try:
         names = Names(tree)
-        found = find_crypto(tree, names) + find_risks(tree, names) + find_secrets(tree)
+        flows = taint.find_flows(tree, names)
+        covered = {(line, tags[0]) for line, _, _, _, tags in flows}   # the flow finding explains these better
+        found = find_crypto(tree, names) + [r for r in find_risks(tree, names) if (r[0], r[4][0] if r[4] else "") not in covered] \
+            + flows + find_secrets(tree)
     except RecursionError:
         notes.append("Python structure was only partly read (nested too deeply)")
         return []
@@ -135,10 +143,17 @@ def scan_text(name, ext, data, kind, ctx, depth, notes):
         extra = rule_engine.run(MALWARE + ctx.custom, joined, ext, kind, skip={f.rule for f in hits})
         glued = line_numbers(joined, [f.line for f in extra])
         hits += [weigh_api(f._replace(line=glued[f.line], advice=f.advice + " (hidden by splitting the text)"), False) for f in extra]
+    if advisories.ecosystem_of(name):
+        found, more = advisories.check(name, data)
+        hits += found
+        notes += more
     if ext in (".py", ".pyw"):
         hits += scan_python(code, ctx, notes)
-    elif ext in rule_engine.C_STYLE | rule_engine.HASH_STYLE:
-        notes.append("Not a Python file: text patterns only, so a match is a hint, not proof")
+    else:
+        if ext in JS:
+            hits += [Finding(*item) for item in taint.find_js_flows(code)]
+        if ext in rule_engine.C_STYLE | rule_engine.HASH_STYLE:
+            notes.append("Not a Python file: text patterns only, so a match is a hint, not proof")
     if b"BEGIN CERTIFICATE" in data:
         at = line_numbers(data, [data.find(b"BEGIN CERTIFICATE")])
         hits += [f._replace(line=next(iter(at.values()))) for f in certs.check_certificate(data)]
@@ -177,12 +192,64 @@ def scan_pe(name, ext, data, ctx, depth, notes):
         lines.append(f"0x{offset:08X}  {snippet(text)}")
         hits.append(weigh_api(f._replace(line=len(lines)), False))
 
+    if pe.managed:
+        hits += scan_dotnet(pe, data, lines)
+
     def anchor(offset, label):
         lines.append(f"0x{offset:08X}  {label}")
         return len(lines)
 
     hits += hidden_pieces(data, "pe", name, ctx, depth, anchor)
     return "\n".join(lines), hits, pe
+
+
+def scan_dotnet(pe, data, lines):
+    """Rules over the names and text constants inside a .NET program. Adds the text constants to the view."""
+    found = dotnet.heaps(pe, data)
+    listed = dotnet.names(found.get("#Strings", b""))
+    constants = dotnet.texts(found.get("#US", b""))
+    if not listed and not constants:
+        return []
+    lines.append("")
+    lines.append(f".NET       {len(listed):,} names and {len(constants):,} text constants (the code itself is not decompiled)")
+    anchor = len(lines)
+    for offset, text in constants[:MAX_SHOWN_CONSTANTS]:
+        lines.append(f"  0x{offset:06X}  {snippet(text.encode('utf-8', 'replace'), 100)}")
+    if len(constants) > MAX_SHOWN_CONSTANTS:
+        lines.append(f"  ... {len(constants) - MAX_SHOWN_CONSTANTS:,} more not shown")
+    blob = "\n".join(listed + [t for _, t in constants]).encode("utf-8", "replace")[:8_000_000]
+    hits = [f._replace(line=anchor) for f in rule_engine.run(DOTNET, blob, "", "dotnet")]
+    if dotnet.odd_name_share(listed) >= 0.4:
+        hits.append(Finding(anchor, "SUSPICIOUS", "Most names inside this .NET program are unreadable, which obfuscators do to hide the code",
+                            "dotnet.unreadable-names", ("T1027.002",), 25))
+    return hits
+
+
+def scan_macros(modules, lines, ctx):
+    """Show each macro module in the view and check its code. Findings point at the line in the view."""
+    hits = []
+    for name, source in modules:
+        lines.append("")
+        lines.append(f"MACRO      {snippet(name.encode('utf-8', 'replace'), 60)}  ({len(source):,} characters)")
+        base = len(lines)
+        shown = source.split("\n")[:MAX_MACRO_LINES]
+        lines.extend(snippet(line.encode("utf-8", "replace"), 200) for line in shown)
+        text = "\n".join(shown).encode("utf-8", "replace")
+        found = rule_engine.run(MALWARE + MACROS + ctx.custom, text, ".vbs", "macro")
+        numbers = line_numbers(text, [f.line for f in found])
+        hits += [f._replace(line=base + numbers[f.line], advice="In the macro code: " + f.advice) for f in found]
+    return hits
+
+
+def read_macros(data, lines, ctx, notes):
+    try:
+        modules = macros.extract(data)
+    except (ValueError, struct.error, IndexError, OverflowError, MemoryError, RecursionError):
+        notes.append("Macro code could not be read (damaged or unusual file); only the presence of macros is detected")
+        return []
+    if not modules:
+        return []
+    return scan_macros(modules, lines, ctx)
 
 
 def scan_binary(name, ext, data, kind, ctx, depth, notes):
@@ -199,8 +266,8 @@ def scan_binary(name, ext, data, kind, ctx, depth, notes):
     if kind == "elf" and b"UPX!" in data[:4096]:
         hits.append(Finding(1, "SUSPICIOUS", "Packed with UPX, which hides the real code", "elf.upx", ("T1027.002",), 25))
     if kind == "ole":
-        notes.append("Macro code is not unpacked; only the presence of macros is detected")
         hits += [f._replace(line=1) for f in check_ole(data)]
+        hits += read_macros(data, lines, ctx, notes)
     if kind == "binary" and ext in (".der", ".cer", ".crt"):
         hits += [f._replace(line=1) for f in certs.check_certificate(data)]
 
@@ -273,7 +340,14 @@ def analyze(path, data, depth=0, ctx=None):
         report.imphash, imports = parsed.imphash, len(parsed.names)
     hits += [f._replace(line=1) for f in check_identity(data, report.sha256, report.imphash, imports)]
     hits += [f._replace(line=1) for f in check_name(path, kind)]
-    hits += yara.run(ctx.yara, data)
+    if ctx.yara:
+        started = time.monotonic()
+        found, finished = yara.run(ctx.yara, data, ctx.yara_left)
+        ctx.yara_left = max(0.0, ctx.yara_left - (time.monotonic() - started))
+        ctx.yara_cut |= not finished
+        hits += found
+    if depth == 0 and ctx.yara_cut:
+        report.notes.append("Only some YARA rules were checked: the time limit ran out. Use a smaller rule set for faster scans")
     report.code = code
     report.findings = finish(hits, code)
     report.notes += notes
@@ -282,8 +356,8 @@ def analyze(path, data, depth=0, ctx=None):
     return report
 
 
-def read_file(path):
-    """Read and check one file from disk."""
+def read_file(path, stamp=None):
+    """Read and check one file from disk. `stamp` is cache.stamp(), computed once for a whole scan."""
     path = Path(path)
     report = Report(str(path))
     try:
@@ -298,7 +372,15 @@ def read_file(path):
         report.error = f"Not scanned: {type(error).__name__}"
         return report
     try:
-        return analyze(path, data)
+        stamp = stamp or (cache.stamp() if cache.enabled() else "")
+        key = cache.key_for(data, path.name)
+        remembered = cache.lookup(key, stamp)
+        if remembered:
+            remembered.path = str(path)
+            return remembered
+        report = analyze(path, data)
+        cache.store(key, stamp, report)
+        return report
     except Exception as error:  # a bug on one odd file must not end the whole scan, and must not pass unseen
         report.error = f"Not scanned: internal error ({type(error).__name__}). Please report this kind of file."
         return report
