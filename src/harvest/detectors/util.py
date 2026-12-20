@@ -1,4 +1,5 @@
 """Small helpers shared by the detectors."""
+import heapq
 import math
 import re
 from bisect import bisect_right
@@ -6,7 +7,7 @@ from collections import Counter
 
 ASCII_RUN = re.compile(rb"[\x20-\x7e]{5,}")
 WIDE_RUN = re.compile(rb"(?:[\x20-\x7e]\x00){5,}")
-MAX_STRINGS_BYTES = 8_000_000
+MAX_STRINGS_BYTES = 24_000_000
 
 
 def entropy(data):
@@ -28,11 +29,12 @@ class Strings:
     Rules run on `blob`, which is far smaller than the file, so scanning stays fast."""
 
     def __init__(self, data):
-        pieces = [(m.start(), m.group()) for m in ASCII_RUN.finditer(data)]
-        pieces += [(m.start(), m.group().replace(b"\x00", b"")) for m in WIDE_RUN.finditer(data)]
-        pieces.sort(key=lambda piece: piece[0])
+        # lazy and in file order, so a file of hundreds of MB never builds a list of millions of pieces
+        ascii_runs = ((m.start(), m.group()) for m in ASCII_RUN.finditer(data))
+        wide_runs = ((m.start(), m.group().replace(b"\x00", b"")) for m in WIDE_RUN.finditer(data))
         self.starts, self.offsets, parts, at = [], [], [], 0
-        for offset, text in pieces:
+        self.truncated = False
+        for offset, text in heapq.merge(ascii_runs, wide_runs, key=lambda piece: piece[0]):
             if at > MAX_STRINGS_BYTES:
                 self.truncated = True
                 break
@@ -40,8 +42,6 @@ class Strings:
             self.offsets.append(offset)
             parts.append(text)
             at += len(text) + 1
-        else:
-            self.truncated = False
         self.blob = b"\n".join(parts)
         self.parts = parts
 

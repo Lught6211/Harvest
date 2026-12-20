@@ -117,6 +117,9 @@ class App:
         self.banner = ""           # what to say about the whole scan
         self.after_scan = ""       # message to add once the scan ends
         self.failure = ""
+        self.have_list = False     # this scan has several files to list
+        self.list_open = True      # the person's choice: show the file list when there is one
+        self.list_shown = False    # the file list is inside the window right now
         root.report_callback_exception = self.report_error
         self.build()
 
@@ -130,7 +133,7 @@ class App:
         root = self.root
         root.title("Harvest")
         root.geometry("1250x780")
-        root.minsize(980, 620)
+        root.minsize(720, 500)
         dark_theme(root)
         self.name_text = tk.StringVar(value="no file")
         self.status = tk.StringVar(value="Drop a file or folder to check it.")
@@ -140,7 +143,7 @@ class App:
 
         menu = ttk.Frame(root, padding=(4, 2))
         menu.pack(fill="x")
-        for text, command in (("Open file", self.choose_file), ("Open folder", self.choose_folder),
+        for text, command in (("\u2630", self.toggle_list), ("Open file", self.choose_file), ("Open folder", self.choose_folder),
                               ("Mark as malware", self.mark), ("Import fingerprints", self.import_list),
                               ("Export", self.export), ("Copy for AI", self.copy_for_ai), ("Guide", self.guide)):
             ttk.Button(menu, text=text, command=command, style="Menu.TButton").pack(side="left")
@@ -186,7 +189,10 @@ class App:
 
         body = ttk.Frame(root)
         body.pack(fill="both", expand=True)
-        self.sidebar = ttk.Frame(body, width=290)
+        self.outer = ttk.PanedWindow(body, orient="horizontal")   # file list | everything else, drag the line between
+        self.outer.pack(fill="both", expand=True)
+        root.bind("<Control-b>", lambda _event: self.toggle_list())
+        self.sidebar = ttk.Frame(self.outer, width=290)
         self.sidebar.pack_propagate(False)
         self.file_table = ttk.Treeview(self.sidebar, columns=("file", "risk"), show="headings", selectmode="browse")
         self.file_table.heading("file", text="files with findings", anchor="w")
@@ -195,8 +201,8 @@ class App:
         self.file_table.column("risk", width=50, stretch=False)
         scrolled(self.file_table)
         self.file_table.bind("<<TreeviewSelect>>", self.pick_file)
-        self.main = ttk.Frame(body)
-        self.main.pack(side="right", fill="both", expand=True)
+        self.main = ttk.Frame(self.outer)
+        self.outer.add(self.main, weight=1)
 
         panes = ttk.PanedWindow(self.main, orient="vertical")
         panes.pack(fill="both", expand=True)
@@ -215,16 +221,20 @@ class App:
         self.code.tag_configure("current", relief="solid", borderwidth=1)
         self.code.tag_configure("number", foreground="#66665f")
 
-        advice_box = tk.Frame(bottom, background=PANEL)
-        advice_box.pack(side="right", fill="y")
+        across_bottom = ttk.PanedWindow(bottom, orient="horizontal")   # findings | suggested fix, drag the line between
+        across_bottom.pack(fill="both", expand=True)
+        findings = ttk.Frame(across_bottom)
+        advice_box = tk.Frame(across_bottom, background=PANEL)
+        across_bottom.add(findings, weight=3)
+        across_bottom.add(advice_box, weight=1)
         self.accent = tk.Frame(advice_box, background=MUTED, width=5)  # takes the colour of the finding
         self.accent.pack(side="left", fill="y")
         tk.Label(advice_box, text="SUGGESTED FIX", background=PANEL, foreground="#ffffff", anchor="w",
                  padx=8, pady=8, font=("Segoe UI", 12, "bold")).pack(fill="x")
-        self.note = dark_text(advice_box, width=48, height=5, wrap="word", font=("Segoe UI", 11))
+        self.note = dark_text(advice_box, width=36, height=5, wrap="word", font=("Segoe UI", 11))
         self.note.configure(background=PANEL)
         self.note.pack(fill="both", expand=True)
-        self.table = ttk.Treeview(bottom, columns=("line", "level", "finding"), show="headings", height=5, selectmode="extended")
+        self.table = ttk.Treeview(findings, columns=("line", "level", "finding"), show="headings", height=5, selectmode="extended")
         for column, width in (("line", 60), ("level", 130), ("finding", 420)):
             self.table.heading(column, text=column, anchor="w")
             self.table.column(column, width=width, stretch=column == "finding")
@@ -319,6 +329,19 @@ class App:
         if len(self.reports) >= 2 * view.MAX_LISTED_FILES:
             self.trim()
 
+    def place_list(self):
+        """Show the file list when there is one and the person has not hidden it."""
+        want = self.have_list and self.list_open
+        if want and not self.list_shown:
+            self.outer.insert(0, self.sidebar, weight=0)
+        elif self.list_shown and not want:
+            self.outer.forget(self.sidebar)
+        self.list_shown = want
+
+    def toggle_list(self):
+        self.list_open = not self.list_open
+        self.place_list()
+
     def trim(self):
         """Keep the most urgent files and count the rest, so a huge folder cannot hide the worst file."""
         ordered = view.sort_reports(self.reports)
@@ -332,15 +355,13 @@ class App:
         self.file_table.delete(*self.file_table.get_children())
         self.files.clear()
         if many:
-            if not self.sidebar.winfo_ismapped():
-                self.sidebar.pack(side="left", fill="y", before=self.main)
             for report in ordered:
                 worst = view.worst_label(report)
                 row = self.file_table.insert("", "end", values=(view.file_label(report.path, self.root_path), report.score or ""),
                                              tags=(view.slug(worst),) if worst else ())
                 self.files[row] = report
-        else:
-            self.sidebar.pack_forget()
+        self.have_list = many
+        self.place_list()
         notes = [self.after_scan] if self.after_scan else []
         if not self.single:
             notes.append(f"{count} file(s) scanned, {len(ordered) + self.dropped} with findings.")

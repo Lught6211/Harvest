@@ -24,6 +24,8 @@ from harvest.rulebook import DOTNET, JS, MACROS, MALWARE, SECRETS, VULNERABILITY
 
 MAX_PYTHON_BYTES = 2_000_000
 MAX_BYTES = 20_000_000
+MAX_PROGRAM_BYTES = 500_000_000   # programs and libraries are often far bigger than scripts
+PROGRAM_KINDS = {"pe", "elf", "macho"}
 MAX_DEPTH = 3
 MAX_FINDINGS = 500
 MAX_HIDDEN_PIECES = 12
@@ -54,7 +56,14 @@ class Context:
 
 
 def size_limit(path):
-    return MAX_PYTHON_BYTES if Path(path).suffix.lower() in (".py", ".pyw") else MAX_BYTES
+    """How big a file may be. Only a real program (judged by its first bytes, not its name) may pass MAX_BYTES."""
+    if Path(path).suffix.lower() in (".py", ".pyw"):
+        return MAX_PYTHON_BYTES
+    try:
+        with open(path, "rb") as handle:
+            return MAX_PROGRAM_BYTES if sniff(handle.read(8192)) in PROGRAM_KINDS else MAX_BYTES
+    except OSError:
+        return MAX_BYTES
 
 
 def normalise_text(data):
@@ -168,7 +177,8 @@ def scan_text(name, ext, data, kind, ctx, depth, notes):
 def scan_pe(name, ext, data, ctx, depth, notes):
     pe = pe_reader.parse(data)
     if pe is None:
-        return scan_binary(name, ext, data, "binary", ctx, depth, notes)
+        code, hits, parsed = scan_binary(name, ext, data, "binary", ctx, depth, notes)
+        return code, hits + bad_header(ext, data, notes), parsed
     lines, where = pe_reader.describe(pe, len(data))
     hits = pe_reader.check(pe, where, data)
     if pe.managed:
@@ -185,7 +195,7 @@ def scan_pe(name, ext, data, ctx, depth, notes):
 
     strings = Strings(data)
     if strings.truncated:
-        notes.append("Only the first 8 MB of text inside the file was checked")
+        notes.append("Only the first 24 MB of text inside the file was checked")
     found = rule_engine.run(MALWARE + ctx.custom + SECRETS + VULNERABILITY, strings.blob, ext, "pe", skip=imported)
     for f in found:
         offset, text = strings.piece(f.line)
@@ -201,6 +211,18 @@ def scan_pe(name, ext, data, ctx, depth, notes):
 
     hits += hidden_pieces(data, "pe", name, ctx, depth, anchor)
     return "\n".join(lines), hits, pe
+
+
+def bad_header(ext, data, notes):
+    """The file starts with MZ but has no valid PE header. Say why, and flag it when it claims to be a program."""
+    at = int.from_bytes(data[0x3C:0x40], "little") if len(data) >= 0x40 else -1
+    found = data[at:at + 4] if 0 <= at <= len(data) else b""
+    notes.append(f"Starts like a Windows program (MZ) but the PE header could not be read "
+                 f"(header offset 0x{max(at, 0):X}, found {found[:4].hex() or 'nothing'}); its code was not checked")
+    if ext in (".exe", ".dll", ".sys", ".scr", ".ocx") and found[:2] not in (b"NE", b"LE", b"LX"):
+        return [Finding(1, "SUSPICIOUS", "Claims to be a Windows program but its header is broken, which can hide it from scanners "
+                        "(or the file is damaged)", "pe.bad-header", ("T1027",), 20)]
+    return []
 
 
 def scan_dotnet(pe, data, lines):
@@ -258,6 +280,8 @@ def scan_binary(name, ext, data, kind, ctx, depth, notes):
     if kind == "archive":
         notes.append("This archive type is not opened (only zip is); its contents were not checked")
     strings = Strings(data)
+    if strings.truncated:
+        notes.append("Only the first 24 MB of text inside the file was checked")
     hits = []
     for f in rule_engine.run(MALWARE + ctx.custom + SECRETS + VULNERABILITY, strings.blob, ext, kind):
         offset, text = strings.piece(f.line)
@@ -364,8 +388,9 @@ def read_file(path, stamp=None):
         if not path.is_file():
             report.error = "Not a file."
             return report
-        if path.stat().st_size > size_limit(path):
-            report.error = f"Not scanned: larger than {size_limit(path) // 1_000_000} MB."
+        limit = size_limit(path)
+        if path.stat().st_size > limit:
+            report.error = f"Not scanned: larger than {limit // 1_000_000} MB."
             return report
         data = path.read_bytes()
     except (OSError, MemoryError) as error:

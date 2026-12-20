@@ -106,7 +106,7 @@ To add a rule, add a `rule(...)` with a `hit` and a `miss` example in `rulebook.
 ## Speed
 
 Results are remembered by file content, name and a fingerprint of Harvest's code, rules, YARA files and advisory database, so scanning an unchanged folder again is fast. Any change to those throws every remembered result away. Turn it off with the environment variable `HARVEST_NO_CACHE=1`. The cache lives in the `cache` folder next to the other Harvest data.
-Big YARA sets are the slow part: each rule is tried on each file, with a 10-second budget per file.
+Big YARA sets are the slow part: each rule is tried on each file, with a 30-second budget per file.
 
 ## Limits
 
@@ -115,7 +115,7 @@ Big YARA sets are the slow part: each rule is tried on each file, with a 10-seco
 - Not checked: .NET code (names and text constants only, no decompiling), macros in the newer encrypted or p-code-only form, multi-byte XOR keys,
   7z, rar and tar archives, certificate validity, delay-load imports. Languages other than Python get text rules only. YARA support is a subset (see above).
 - Dependency checks need the offline database (`update-advisories`) and an exact version. Ranges such as `^1.2.0`, and files such as `yarn.lock`, `pom.xml` and `Gemfile.lock`, are not read. The database download code has not been tried against the live server.
-- Files over 20 MB (2 MB for Python) are skipped and listed as skipped.
+- Programs and libraries (.exe, .dll, ELF, Mach-O) up to 500 MB are scanned; only the first 24 MB of text inside is checked. Other files over 20 MB (2 MB for Python) are skipped and listed as skipped.
 - The window was written without a screen to test on; the logic is tested, the look is not.
 
 ## License

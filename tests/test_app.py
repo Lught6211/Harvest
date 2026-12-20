@@ -30,7 +30,10 @@ class Widget:
     def winfo_children(self):
         return []
 
-    def insert(self, _where, chars, *more):  # a text box: text, tags, text, tags ...
+    def insert(self, _where, chars, *more, **options):  # a text box: text, tags, text, tags ... (a paned window passes options)
+        if options:
+            self.log.append(("insert", (chars,), options))
+            return
         self.chunks.append(chars)
         self.chunks.extend(more[1::2])
 
@@ -141,6 +144,23 @@ class Window(unittest.TestCase):
         self.assertEqual([Path(r.path).name for r in self.app.reports], ["clean.txt"])
         self.assertEqual(self.app.meter_text.get(), "no sign of malware found")
         self.assertEqual(self.app.file_table.rows, {})  # no sidebar for one file
+
+    def test_file_list_can_be_hidden_and_shown_again(self):
+        self.open(self.root)
+        self.assertTrue(self.app.list_shown)
+        self.app.toggle_list()
+        self.assertFalse(self.app.list_shown)
+        self.app.toggle_list()
+        self.assertTrue(self.app.list_shown)
+
+    def test_hidden_file_list_stays_hidden_for_the_next_scan_and_never_appears_for_one_file(self):
+        self.open(self.root)
+        self.app.toggle_list()
+        self.open(self.root)
+        self.assertFalse(self.app.list_shown)
+        self.app.toggle_list()
+        self.open(self.root / "clean.txt")
+        self.assertFalse(self.app.list_shown)
 
     def test_folder_with_nothing_found_says_so_without_overclaiming(self):
         (self.root / "evil.ps1").unlink()
