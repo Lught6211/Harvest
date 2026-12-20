@@ -157,6 +157,7 @@ def ask(prompt, api_key, model=DEFAULT_MODEL, opener=None):
         with opener(request, timeout=90) as response:
             answer = json.loads(response.read(MAX_REPLY_BYTES))
     except urllib.error.HTTPError as error:
+        error.close()
         raise LearnError(f"The API refused the request (HTTP {error.code})") from None
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as error:
         raise LearnError(f"Could not reach the API: {type(error).__name__}") from None
@@ -183,6 +184,7 @@ def download_advisories(ecosystem, target, opener=None):
                     raise LearnError(f"{ecosystem} download is larger than {MAX_DOWNLOAD // 1_000_000} MB; stopped")
                 out.write(chunk)
     except urllib.error.HTTPError as error:
+        error.close()
         raise LearnError(f"{ecosystem}: the server refused the request (HTTP {error.code})") from None
     except (urllib.error.URLError, TimeoutError, OSError) as error:
         raise LearnError(f"{ecosystem}: could not download ({type(error).__name__})") from None
