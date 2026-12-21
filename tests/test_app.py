@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from harvest import view
+from harvest import prefs, safe, view
 from harvest.model import Finding, Report
 
 
@@ -82,7 +82,7 @@ class Var:
 
 def fake_tkinter():
     tk, ttk, dialogs, boxes = (types.ModuleType(name) for name in ("tkinter", "tkinter.ttk", "tkinter.filedialog", "tkinter.messagebox"))
-    for name in ("Frame", "Label", "Entry", "Toplevel", "Tk"):
+    for name in ("Frame", "Label", "Entry", "Toplevel", "Tk", "Menu"):
         setattr(tk, name, Widget)
     tk.Text, tk.StringVar = Widget, Var
     for name in ("Frame", "Label", "Button", "Scrollbar", "PanedWindow", "Style"):
@@ -109,12 +109,14 @@ class Window(unittest.TestCase):
         cls.modules = mock.patch.dict(sys.modules, {**fake_tkinter(), "tkinterdnd2": None})
         cls.modules.start()
         sys.modules.pop("harvest.app", None)
+        sys.modules.pop("harvest.overlay", None)
         cls.module = importlib.import_module("harvest.app")
 
     @classmethod
     def tearDownClass(cls):
         cls.modules.stop()
         sys.modules.pop("harvest.app", None)
+        sys.modules.pop("harvest.overlay", None)
 
     def setUp(self):
         self.dir = tempfile.TemporaryDirectory()
@@ -123,18 +125,163 @@ class Window(unittest.TestCase):
         (self.root / "evil.ps1").write_text("cmd /c vssadmin delete shadows /all /quiet\nSet-MpPreference -DisableRealtimeMonitoring $true\n")
         (self.root / "weak.py").write_text("import hashlib\nh = hashlib.md5(b'x')\n")
         (self.root / "clean.txt").write_text("nothing to see\n")
+        for module, name in ((prefs, "PATH"), (safe, "FILE")):   # never touch the real settings or safe list
+            patch = mock.patch.object(module, name, self.root / f"{name}.test")
+            patch.start()
+            self.addCleanup(patch.stop)
         self.app = self.module.App(Widget())
+
+    def open_worst(self):
+        self.open(self.root)
+        self.app.show(self.app.reports[0])
 
     def open(self, *paths, **options):
         self.app.open_paths(paths, **options)
         pump(self.app)
 
+    def test_filter_box_narrows_the_file_list_and_clears(self):
+        self.open(self.root)
+        self.app.find_text.set("WEAK")
+        self.app.fill_files()
+        self.assertEqual([values[0] for values, _tags in self.app.file_table.rows.values()][1:], ["weak.py"])
+        self.app.clear_filter()
+        self.assertEqual(len(self.app.file_table.rows), 3)
+
+    def test_findings_table_shows_rule_name(self):
+        self.open_worst()
+        rules = {values[2] for values, _tags in self.app.table.rows.values()}
+        self.assertTrue(any(r.startswith("malware.") for r in rules), rules)
+
+    def test_tween_lands_exactly_and_newer_move_replaces_older(self):
+        later, seen = [], []
+        self.app.root.after = lambda _ms, fn, *args: later.append((fn, args))
+        self.app.tween("k", 0, 10, seen.append, frames=4)
+        self.app.tween("k", 0, 100, seen.append, frames=4)  # replaces the first: its queued step must do nothing
+        while later:
+            fn, args = later.pop(0)
+            fn(*args)
+        self.assertEqual(seen[-1], 100)
+        self.assertNotIn(10, seen)
+
+    def test_counters_and_meter_end_on_the_real_numbers(self):
+        later = []
+        self.app.root.after = lambda _ms, fn, *args: later.append((fn, args))
+        self.open_worst()
+        while later:
+            fn, args = later.pop(0)
+            if fn.__name__ == "poll":
+                continue
+            fn(*args)
+        counts = view.tally(self.app.current.findings)
+        self.assertEqual(self.app.shown, dict(counts))
+        self.assertAlmostEqual(self.app.meter_now, min(self.app.current.score, 100) / 100)
+
+    def test_tooltip_shows_after_delay_and_hides(self):
+        class Placed(Widget):
+            def winfo_rootx(self): return 10
+            def winfo_rooty(self): return 20
+            def winfo_height(self): return 30
+        widget = Placed()
+        tip = self.module.Tip(widget, "hello")
+        tip.schedule()
+        self.assertIn("after", [name for name, _ in widget.log])
+        tip.show()
+        self.assertIsNotNone(tip.window)
+        tip.hide()
+        self.assertIsNone(tip.window)
+
+    def test_summary_row_shows_totals_and_worst_files(self):
+        self.open(self.root)
+        text = self.app.code.text()
+        self.assertIn("3 file(s) scanned, 2 with findings", text)
+        self.assertIn("evil.ps1", text)
+        self.assertIn("WHAT TO DO NEXT", text)
+        self.app.show(self.app.reports[0])
+        self.app.file_table.picked = (self.app.summary_row,)
+        self.app.pick_file(None)
+        self.assertIsNone(self.app.current)
+
+    def test_sort_by_name_and_back(self):
+        self.open(self.root)
+        self.app.sort_files("name")
+        self.assertEqual([v[0] for v, _t in self.app.file_table.rows.values()][1:], ["evil.ps1", "weak.py"])
+        self.app.sort_files("risk")
+        self.assertEqual(self.app.sort_mode, "risk")
+
+    def test_next_finding_wraps_around(self):
+        self.open_worst()
+        rows = self.app.table.get_children()
+        self.assertGreater(len(rows), 1)
+        self.app.table.picked = (rows[-1],)
+        self.app.step_finding(1)
+        self.assertEqual(self.app.table.picked, (rows[0],))
+        self.app.step_finding(-1)
+        self.assertEqual(self.app.table.picked, (rows[-1],))
+
+    def test_mark_as_safe_labels_but_keeps_findings_and_can_be_undone(self):
+        self.open(self.root / "weak.py")
+        sha, count = self.app.current.sha256, len(self.app.current.findings)
+        yes = mock.patch.object(self.module.messagebox, "askyesno", lambda *a: True, create=True)
+        with yes:
+            self.app.mark_safe()
+            pump(self.app)
+        self.assertTrue(self.app.current.safe)
+        self.assertEqual(len(self.app.current.findings), count)
+        self.assertIn(sha, safe.load())
+        self.assertIn("marked safe by you", self.app.status.get() + self.module.view.row_name(self.app.current, "") + str(self.app.name_text.get()))
+        with yes:
+            self.app.mark_safe()
+            pump(self.app)
+        self.assertFalse(self.app.current.safe)
+        self.assertNotIn(sha, safe.load())
+
+    def test_known_malware_cannot_be_marked_safe(self):
+        self.open(self.root / "weak.py")
+        self.app.current.findings.append(Finding(1, "KNOWN MALWARE", "listed", "known.sha256"))
+        self.app.mark_safe()
+        self.assertIn("cannot be marked safe", self.app.status.get())
+        self.assertNotIn(self.app.current.sha256, safe.load())
+
+    def test_choices_are_saved_and_loaded(self):
+        self.app.sort_mode, self.app.list_open = "name", False
+        self.app.root.geometry = lambda *a: "1000x700+10+10"
+        self.app.root.destroy = lambda: None
+        self.app.close()
+        saved = prefs.load()
+        self.assertEqual((saved["sort"], saved["list_open"], saved["geometry"]), ("name", False, "1000x700"))
+        again = self.module.App(Widget())
+        self.assertEqual((again.sort_mode, again.list_open), ("name", False))
+
+    def test_help_opens_on_each_tab_and_closes(self):
+        self.app.show_help()
+        self.assertTrue(self.app.help.is_open)
+        self.assertTrue(prefs.load() == {} and self.app.prefs["seen_help"])
+        credits = [i for i, (name, _c) in enumerate(self.module.Help.__init__.__globals__["TABS"]) if name == "Credits"][0]
+        self.app.help.select(credits)
+        text = self.app.help.text.text()
+        self.assertIn("Wan", text)
+        self.assertIn("AI (Claude", text)
+        self.app.escape()
+        self.assertFalse(self.app.help.is_open)
+
+    def test_zoom_stays_between_limits_and_resets(self):
+        for _ in range(40):
+            self.app.zoom(1)
+        self.assertEqual(self.app.size, 24)
+        for _ in range(40):
+            self.app.zoom(-1)
+        self.assertEqual(self.app.size, 7)
+        self.app.zoom(0)
+        self.assertEqual(self.app.size, 11)
+
     def test_folder_scan_lists_only_files_with_findings_worst_first(self):
         self.open(self.root)
         self.assertEqual([Path(r.path).name for r in self.app.reports], ["evil.ps1", "weak.py"])
-        self.assertEqual(self.app.current, self.app.reports[0])
-        self.assertEqual([values[0] for values, _tags in self.app.file_table.rows.values()], ["evil.ps1", "weak.py"])
+        self.assertIsNone(self.app.current)  # the summary is showing
+        self.assertIn("SCAN SUMMARY", self.app.code.text())
+        self.assertEqual([values[0] for values, _tags in self.app.file_table.rows.values()][1:], ["evil.ps1", "weak.py"])
         self.assertIn("3 file(s) scanned, 2 with findings", self.app.status.get())
+        self.app.show(self.app.reports[0])
         self.assertIn("vssadmin", self.app.code.text())
         self.assertRegex(self.app.meter_text.get(), r"^risk \d+/100")
         self.assertEqual(self.app.table.count, len(view.visible_findings(self.app.current.findings, set())))
@@ -161,6 +308,28 @@ class Window(unittest.TestCase):
         self.app.toggle_list()
         self.open(self.root / "clean.txt")
         self.assertFalse(self.app.list_shown)
+
+    def test_esc_ends_a_running_scan_and_says_so(self):
+        self.app.reports = [self.report("a.py", "WEAK NOW")]
+        self.app.polling, self.app.scanned = True, 40
+        self.app.stop()
+        self.app.stop()  # a second press changes nothing
+        self.app.poll()
+        self.assertFalse(self.app.polling)
+        self.assertIn("Stopped early, about 40 file(s)", self.app.banner)
+
+    def test_esc_does_nothing_when_no_scan_is_running(self):
+        generation = self.app.generation
+        self.app.stop()
+        self.assertEqual(self.app.generation, generation)
+
+    def test_copy_result_has_hash_and_rules_but_not_the_file(self):
+        self.open(self.root / "evil.ps1")
+        self.app.copy_result()
+        text = next(args[0] for name, args in self.app.root.log if name == "clipboard_append")
+        self.assertIn("sha256: " + self.app.current.sha256, text)
+        self.assertIn("evil.ps1", text)
+        self.assertNotIn("Set-MpPreference -DisableRealtimeMonitoring $true", text)
 
     def test_folder_with_nothing_found_says_so_without_overclaiming(self):
         (self.root / "evil.ps1").unlink()
@@ -203,7 +372,7 @@ class Window(unittest.TestCase):
         return r
 
     def test_clicking_a_level_hides_and_shows_it(self):
-        self.open(self.root)
+        self.open_worst()
         before = len(self.app.rows)
         self.assertGreater(before, 1)
         self.app.toggle("SUSPICIOUS")
@@ -213,14 +382,14 @@ class Window(unittest.TestCase):
         self.assertEqual(len(self.app.rows), before)
 
     def test_choosing_a_finding_shows_its_fix(self):
-        self.open(self.root)
+        self.open_worst()
         self.app.table.picked = (next(iter(self.app.rows)),)
         self.app.jump(None)
         self.assertIn("rule: ", self.app.note.text())
 
     def test_choosing_another_file_shows_it_and_resets_filters(self):
         self.open(self.root)
-        second = self.app.file_table.get_children()[1]
+        second = self.app.file_table.get_children()[2]
         self.app.hidden = {"QUANTUM RISK"}
         self.app.file_table.picked = (second,)
         self.app.pick_file(None)
@@ -249,9 +418,8 @@ class Window(unittest.TestCase):
         self.assertTrue(self.app.status.get().startswith("Remembered."))
 
     def test_marking_keeps_the_file_list(self):
-        self.open(self.root)
+        self.open_worst()
         before = [values[0] for values, _tags in self.app.file_table.rows.values()]
-        self.app.pick_file(None)
         with mock.patch.object(self.module.messagebox, "askyesno", lambda *a: True, create=True), \
                 mock.patch.object(self.module.learn, "mark_malware", return_value=(True, False)):
             self.app.mark()
@@ -319,7 +487,7 @@ class Window(unittest.TestCase):
         self.assertEqual(self.app.root.report_callback_exception, self.app.report_error)
 
     def test_an_error_inside_the_worker_shows_in_the_window(self):
-        with mock.patch.object(self.module, "read_file", side_effect=RuntimeError("boom")):
+        with mock.patch.object(self.module, "scan_all", side_effect=RuntimeError("boom")):
             self.open(self.root)
         self.assertIn("Scan stopped: RuntimeError: boom", self.app.status.get())
 

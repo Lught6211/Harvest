@@ -52,6 +52,8 @@ class Report:
     sha256: str = ""
     imphash: str = ""
     error: str = ""
+    seconds: float = 0.0                              # how long reading and checking took, for finding what is slow
+    safe: bool = False                                # the person marked this fingerprint as safe; findings are still kept
 
     @property
     def score(self):

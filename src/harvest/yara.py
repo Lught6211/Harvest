@@ -5,6 +5,7 @@ ascii and fullword; conditions with and / or / not, comparisons, filesize, uint8
 `N of`, `any of`, `all of`, `none of`, `#count`, `$s at N` and `$s in (a..b)`. A rule that needs more
 (modules such as pe, xor or base64 strings, for loops, private or global rules) is skipped and listed,
 never silently ignored. A rule that fires is SUSPICIOUS: a reason to look closer, not proof."""
+import os
 import re
 import time
 from functools import lru_cache
@@ -23,7 +24,7 @@ MAX_MATCHES = 1000       # matches counted per string
 JUMP_LIMIT = 512         # shortcut: an open hex jump [-] is capped at this many bytes; upgrade only if real rules need more
 MAX_TOTAL_JUMP = 1024
 DEFAULT_WEIGHT = 35
-SCAN_SECONDS = 10        # shortcut: per file and everything unpacked from it; a faster matcher would not need a budget
+SCAN_SECONDS = 3         # shortcut: per file and everything unpacked from it; a faster matcher would not need a budget
 SECTIONS = {"meta", "strings", "condition"}
 MODIFIERS = {"nocase", "wide", "ascii", "fullword", "private"}
 UNSUPPORTED_MODIFIERS = {"xor", "base64", "base64wide"}
@@ -619,6 +620,8 @@ def load_cached(listing):
 
 def load(folder=None):
     """(rules, notes) from every .yar / .yara file in the folder. Rereads only when a file changed."""
+    if os.environ.get("HARVEST_NO_YARA") and folder is None:
+        return (), ["YARA rules switched off (HARVEST_NO_YARA)"]
     folder = Path(folder) if folder else FOLDER
     files = sorted(p for p in folder.glob("*") if p.suffix.lower() in (".yar", ".yara") and p.is_file()) if folder.is_dir() else []
     if not files:

@@ -6,10 +6,12 @@ import os
 import re
 import struct
 import time
+from concurrent.futures import FIRST_COMPLETED, wait
+from itertools import chain, islice
 from pathlib import Path
 
 from harvest import rules as rule_engine
-from harvest import advisories, cache, yara
+from harvest import advisories, cache, safe, yara
 from harvest.detectors import certs, deobfuscate, dotnet, macros, taint
 from harvest.detectors import pe as pe_reader
 from harvest.detectors.crypto import find_crypto
@@ -48,7 +50,7 @@ class Context:
 
     def __init__(self):
         self.custom, self.notes = rule_engine.load_approved()
-        self.yara, yara_notes = yara.load()
+        self.yara, yara_notes = ((), []) if os.environ.get("HARVEST_NO_YARA") else yara.load()
         self.yara_left, self.yara_cut = yara.SCAN_SECONDS, False
         self.notes += yara_notes
         self.hidden_left = MAX_HIDDEN_PIECES
@@ -105,14 +107,14 @@ def hidden_pieces(data, outer_kind, name, ctx, depth, anchor):
         line = anchor(piece.offset, f"hidden {piece.how}")
         if piece.is_program:
             plain = piece.how == "plain"
-            weight = 25 if plain and outer_kind == "pe" else 60 if plain else 55
+            weight = 12 if plain and outer_kind == "pe" else 60 if plain else 55
             tags = ("T1027.009",) if plain else ("T1027", "T1140")
             hits.append(Finding(line, "SUSPICIOUS", f"A Windows program is hidden inside this file ({piece.how}); Harvest checked it separately",
                                 "hidden.program-plain" if plain else "hidden.program-encoded", tags, weight))
             if depth < MAX_DEPTH:
                 child = analyze(f"{name}[{piece.how}]", piece.payload, depth + 1, ctx)
                 hits += [f._replace(line=line, advice=f"Inside the hidden program: {f.advice}")
-                         for f in child.findings if f.label != "STRONG"]
+                         for f in child.findings if f.label != "STRONG" and not f.rule.startswith("file.")]  # the made-up child name is not a disguise
         else:
             text = deobfuscate.as_text(piece.payload)
             for f in rule_engine.run(MALWARE + ctx.custom, text, "", "text"):
@@ -341,11 +343,24 @@ def finish(hits, code):
     return sorted(unique, key=lambda f: (f.line, LEVELS.index(f.label), f.rule))
 
 
+LISTED = " (inside a list of detection rules: this describes malware, it is not malware)"
+
+
+def is_rule_list(data):
+    """YARA or Sigma rules, or Harvest's own rulebook. Their text is full of the very strings they hunt for.
+    shortcut: a real malware file could copy this shape to lower its score; the findings stay listed, their points drop to 0."""
+    return (data.count(b"condition:") >= 2 and (b"strings:" in data or b"detection:" in data)) or (b"hit=[" in data and b"miss=[" in data)
+
+
+NAMED_FILES = {"dockerfile": ".dockerfile", "containerfile": ".dockerfile", "jenkinsfile": ".groovy", "gemfile": ".rb",
+               "rakefile": ".rb", "vagrantfile": ".rb", "makefile": ".sh", "pkgbuild": ".sh"}  # names with no extension
+
+
 def analyze(path, data, depth=0, ctx=None):
     """Check the bytes of one file. `path` is used for its name only."""
     ctx = ctx or Context()
     name = Path(str(path)).name
-    ext = Path(name).suffix.lower()
+    ext = Path(name).suffix.lower() or NAMED_FILES.get(name.lower(), "")
     kind = sniff(data)
     report = Report(str(path), size=len(data), kind=kind, sha256=hashlib.sha256(data).hexdigest())
     if depth == 0:
@@ -372,6 +387,10 @@ def analyze(path, data, depth=0, ctx=None):
         hits += found
     if depth == 0 and ctx.yara_cut:
         report.notes.append("Only some YARA rules were checked: the time limit ran out. Use a smaller rule set for faster scans")
+    if kind == "text" and is_rule_list(data):
+        hits = [f._replace(weight=0, advice=f.advice + LISTED) if f.rule.startswith(("malware.", "yara.")) else f
+                for f in hits]
+        notes.append("Looks like a list of detection rules: matches inside it describe malware, they are not malware")
     report.code = code
     report.findings = finish(hits, code)
     report.notes += notes
@@ -382,6 +401,13 @@ def analyze(path, data, depth=0, ctx=None):
 
 def read_file(path, stamp=None):
     """Read and check one file from disk. `stamp` is cache.stamp(), computed once for a whole scan."""
+    started = time.perf_counter()
+    report = read_and_check(path, stamp)
+    report.seconds = time.perf_counter() - started
+    return report
+
+
+def read_and_check(path, stamp):
     path = Path(path)
     report = Report(str(path))
     try:
@@ -402,13 +428,95 @@ def read_file(path, stamp=None):
         remembered = cache.lookup(key, stamp)
         if remembered:
             remembered.path = str(path)
-            return remembered
+            return safe.apply(remembered)
         report = analyze(path, data)
         cache.store(key, stamp, report)
-        return report
+        return safe.apply(report)
     except Exception as error:  # a bug on one odd file must not end the whole scan, and must not pass unseen
         report.error = f"Not scanned: internal error ({type(error).__name__}). Please report this kind of file."
         return report
+
+
+PARALLEL_FROM = 64         # a scan with fewer files is faster in one process than starting several
+BIG_FILE = 50_000_000      # bigger files are read here, one at a time, so workers never hold several at once
+STALL_SECONDS = 180        # no result from any worker for this long: give up on the workers
+fell_back = ""             # why the last scan stopped using workers, for the command line to tell the person
+
+
+def default_workers():
+    """HARVEST_WORKERS=1 turns the extra processes off. Otherwise leave a core or two for the window."""
+    try:
+        return max(1, int(os.environ["HARVEST_WORKERS"]))
+    except (KeyError, ValueError):
+        return max(1, min(6, (os.cpu_count() or 1) - 1))
+
+
+def _quiet_worker():
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)  # Ctrl+C belongs to the main process, which stops the workers
+
+
+def make_pool(workers):
+    from concurrent.futures import ProcessPoolExecutor  # only a big scan needs it; it pulls in multiprocessing
+    return ProcessPoolExecutor(max_workers=workers, initializer=_quiet_worker)
+
+
+def scan_all(paths, stamp=None, workers=None):
+    """Yield (path, Report) for every path, in any order. A big scan uses several processes.
+    If they cannot start or one dies, the rest is read in this process, so the scan never fails because of them.
+    Close the generator to stop early."""
+    paths = iter(paths)
+    workers = default_workers() if workers is None else workers
+    first = list(islice(paths, PARALLEL_FROM))
+    paths = chain(first, paths)
+    if workers < 2 or len(first) < PARALLEL_FROM:
+        for path in paths:
+            yield path, read_file(path, stamp)
+        return
+    try:
+        pool = make_pool(workers)
+    except (OSError, ValueError, NotImplementedError):
+        for path in paths:
+            yield path, read_file(path, stamp)
+        return
+    global fell_back
+    fell_back = ""
+    waiting = {}
+    try:
+        while True:
+            while len(waiting) < workers * 4:
+                path = next(paths, None)
+                if path is None:
+                    break
+                try:
+                    big = Path(path).stat().st_size > BIG_FILE
+                except OSError:
+                    big = True  # let read_file report it
+                if big:
+                    yield path, read_file(path, stamp)
+                else:
+                    waiting[pool.submit(read_file, path, stamp)] = path
+            if not waiting:
+                return
+            done, _ = wait(waiting, timeout=STALL_SECONDS, return_when=FIRST_COMPLETED)
+            if not done:  # workers alive but silent: seen on some Windows setups. Finish in this process instead.
+                fell_back = f"no result from the worker processes for {STALL_SECONDS} s; the rest was scanned in one process"
+                pool.shutdown(wait=False, cancel_futures=True)
+                for left in list(waiting.values()) + list(paths):
+                    yield left, read_file(left, stamp)
+                return
+            for future in done:
+                path = waiting.pop(future)
+                try:
+                    yield path, future.result()
+                except Exception:  # a worker died: read this file here and stop using the pool
+                    yield path, read_file(path, stamp)
+                    pool.shutdown(wait=False, cancel_futures=True)
+                    for left in list(waiting.values()) + list(paths):
+                        yield left, read_file(left, stamp)
+                    return
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 def folder_id(folder):

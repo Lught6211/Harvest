@@ -114,6 +114,11 @@ def tally(findings):
     return {label: sum(f.label == label for f in findings) for label in LEVELS}
 
 
+def row_name(report, root):
+    """The name in the file list: a tick in front of files the person marked as safe."""
+    return ("\u2713 " if report.safe else "") + file_label(report.path, root)
+
+
 def file_label(path, root):
     """Short name for the file list: relative to the scanned folder when there is one."""
     try:
@@ -127,3 +132,51 @@ def header_facts(report):
     if report.imphash:
         facts.append(f"imphash {report.imphash[:12]}\u2026")
     return " \u00b7 ".join(facts)
+
+
+def result_text(report):
+    """Everything worth sending when reporting a miss or a false alarm. No file contents, only names, hashes and rule ids."""
+    lines = [f"file: {Path(report.path).name}", f"sha256: {report.sha256}", f"kind: {report.kind}, {report.size:,} bytes",
+             f"malware risk: {report.score}/100 ({report.verdict})"]
+    if report.imphash:
+        lines.append(f"imphash: {report.imphash}")
+    lines += [f"not checked: {note}" for note in report.notes]
+    lines += [f"line {f.line}  [{f.label}]  {f.rule or '-'}  {f.advice}" for f in report.findings if f.label != "STRONG"]
+    return "\n".join(lines)
+
+
+def sort_by(reports, mode):
+    """The file list order: 'risk' (worst first, the default) or 'name'."""
+    if mode == "name":
+        return sorted(reports, key=lambda r: str(r.path).lower())
+    return sort_reports(reports)
+
+
+NEXT_STEPS = {
+    "KNOWN MALWARE": "Do not open the known-malware files. Isolate or delete them.",
+    "SUSPICIOUS": "Check suspicious files first: open one, read the flagged lines, and upload its SHA-256 (not the file) to virustotal.com.",
+    "WEAK NOW": "Fix the 'weak now' findings. Each one has a suggested fix.",
+    "QUANTUM RISK": "Plan to replace 'quantum risk' cryptography over time. It is safe today.",
+}
+
+
+def summary_text(reports, root, scanned, dropped=0, limit=5):
+    """The page shown after a folder scan: totals, the worst files, and what to do next. No file contents."""
+    counts = {label: sum(tally(r.findings)[label] for r in reports) for label in LEVELS}
+    lines = ["SCAN SUMMARY", "", f"{scanned:,} file(s) scanned, {len(reports) + dropped:,} with findings.", ""]
+    shown = [label for label in LEVELS if counts[label]]
+    lines += [f"  {SHOWN[label]:<14}{counts[label]:>6}" for label in shown] or ["  nothing found"]
+    worst = sort_reports(reports)[:limit]
+    if worst:
+        lines += ["", "WORST FILES", ""]
+        lines += [f"  {r.score:>3}  {row_name(r, root)}" for r in worst]
+    marked = sum(r.safe for r in reports)
+    if marked:
+        lines += ["", f"{marked} file(s) you marked safe (\u2713) are still listed with all their findings."]
+    lines += ["", "WHAT TO DO NEXT", ""]
+    steps = [NEXT_STEPS[label] for label in LEVELS if counts[label] and label in NEXT_STEPS]
+    steps += ["Click a file in the list to see its findings.",
+              "A false alarm? Open the file and press Mark as safe.",
+              "Nothing found does not prove the files are safe." if not shown else ""]
+    lines += [f"  {n}. {text}" for n, text in enumerate([s for s in steps if s], 1)]
+    return "\n".join(lines)

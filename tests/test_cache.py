@@ -79,7 +79,7 @@ class Cache(unittest.TestCase):
         self.assertTrue(scanner.read_file(self.file).findings)
 
     def test_old_entries_are_removed_when_the_cache_is_full(self):
-        with mock.patch.object(cache, "MAX_ENTRIES", 20):
+        with mock.patch.object(cache, "MAX_ENTRIES", 20), mock.patch.object(cache, "PRUNE_ONE_IN", 1):
             for i in range(60):
                 cache.store(f"k{i}", "s", scanner.Report("x", code=str(i)))
         db = sqlite3.connect(cache.FOLDER / "results.sqlite")

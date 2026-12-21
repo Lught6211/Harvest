@@ -1,4 +1,8 @@
 """python -m harvest opens the window."""
-from harvest.app import main
+import multiprocessing
 
-main()
+if __name__ == "__main__":
+    multiprocessing.freeze_support()  # the .exe starts copies of itself as scan workers; this sends them to work
+    from harvest.app import main
+
+    main()

@@ -3,6 +3,7 @@
 Built-in rules live in rulebook.py. Rules approved by a person live as JSON files in
 <app folder>/rules/approved. Every rule carries examples that must match (hit) and must not
 match (miss), and the tests check them, so a rule cannot silently stop working."""
+import functools
 import json
 import os
 import re
@@ -61,15 +62,74 @@ def applies(r, ext, kind):
     return (r.langs is None or ext in r.langs) and (r.kinds is None or kind in r.kinds)
 
 
+def longest_literal(items):
+    """The longest run of plain characters at the top level of a parsed pattern, as bytes."""
+    best, now = b"", bytearray()
+    for op, arg in items:
+        if str(op) == "LITERAL":
+            now.append(arg)
+            if len(now) > len(best):
+                best = bytes(now)
+        else:
+            now = bytearray()
+    return best
+
+
+@functools.lru_cache(maxsize=None)
+def required(pattern):
+    """(texts, ignore_case): every match of this pattern contains at least one of these plain texts (lowercased when
+    ignore_case). A plain `in` test is far faster than a regex search, so it rules out most patterns first.
+    Only top-level plain characters count; anything unusual (a repeat, a group) ends a run, and a choice of
+    several words counts only when every word has plain text. So this can only skip a pattern that truly cannot match."""
+    nocase = bool(pattern.flags & re.I)
+    try:
+        from re import _parser
+        items = list(_parser.parse(pattern.pattern, pattern.flags))
+    except Exception:  # shortcut: relies on a private module of the standard library; without it every pattern is just searched
+        return (), False
+    found = (longest_literal(items),)
+    if len(found[0]) < 3:  # a choice at the top level (the parser may have pulled a shared first letter out in front of it)
+        for op, arg in items:
+            if str(op) == "BRANCH":
+                found = tuple(longest_literal(branch) for branch in arg[1])
+                break
+    if not found or any(len(text) < 3 for text in found):
+        return (), False
+    return (tuple(text.lower() for text in found) if nocase else found), nocase
+
+
+def could_match(rule, data, lowered):
+    """False when a pattern of the rule needs plain text that the data does not hold."""
+    for pattern in rule.patterns:
+        texts, nocase = required(pattern)
+        if texts:
+            where = lowered() if nocase else data
+            if not any(text in where for text in texts):
+                return False
+    return True
+
+
 def run(rules, data, ext="", kind="", skip=frozenset()):
     """Return Findings with byte positions in `data`. A rule with several patterns fires once.
     A rule with one pattern fires on every match, so each line gets marked."""
     hits = []
+    lower = []
+
+    def lowered():
+        if not lower:
+            lower.append(data.lower())
+        return lower[0]
+
     for r in rules:
-        if r.id in skip or not applies(r, ext, kind):
+        if r.id in skip or not applies(r, ext, kind) or not could_match(r, data, lowered):
             continue
-        found = [pattern.search(data) for pattern in r.patterns]
-        if not all(found):
+        found = []
+        for pattern in r.patterns:  # stop at the first pattern that is missing
+            m = pattern.search(data)
+            if not m:
+                break
+            found.append(m)
+        if len(found) < len(r.patterns):
             continue
         if len(r.patterns) == 1:
             for count, m in enumerate(r.patterns[0].finditer(data)):
@@ -117,8 +177,8 @@ def mask_comments(data, ext):
 
 
 C_STYLE = {".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx", ".java", ".kt", ".scala", ".groovy", ".cs", ".go",
-           ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".m", ".php", ".rs", ".swift"}
-HASH_STYLE = {".rb", ".sh", ".bash", ".yml", ".yaml", ".toml", ".conf", ".ini", ".properties", ".env"}
+           ".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".m", ".php", ".rs", ".swift", ".tf", ".tfvars", ".dart", ".sql"}
+HASH_STYLE = {".rb", ".sh", ".bash", ".yml", ".yaml", ".toml", ".conf", ".ini", ".properties", ".env", ".dockerfile", ".ps1", ".psm1", ".pl", ".r"}
 STRING = rb"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'"
 C_COMMENTS = re.compile(STRING + rb"|`(?:\\.|[^`\\])*`|//[^\n]*|/\*.*?\*/", re.S)
 HASH_COMMENTS = re.compile(STRING + rb"|#[^\n]*")

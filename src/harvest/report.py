@@ -40,7 +40,7 @@ def to_json(reports, root="."):
         if not (r.findings or r.error):
             continue
         files.append({"path": relative(r.path, root), "kind": r.kind, "size": r.size, "sha256": r.sha256,
-                      "imphash": r.imphash, "risk_score": r.score, "verdict": r.verdict, "notes": r.notes,
+                      "imphash": r.imphash, "marked_safe_by_user": r.safe, "risk_score": r.score, "verdict": r.verdict, "notes": r.notes,
                       "findings": [{"line": f.line, "level": f.label, "rule": f.rule, "message": f.advice,
                                     "tags": list(f.tags), "weight": f.weight} for f in r.findings]})
     return json.dumps({"tool": "Harvest", "version": __version__, "summary": summary(reports), "files": files}, indent=2)

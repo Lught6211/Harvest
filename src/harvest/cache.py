@@ -6,6 +6,7 @@ them and every remembered result is ignored. Set HARVEST_NO_CACHE=1 to turn it o
 import hashlib
 import json
 import os
+import random
 import sqlite3
 import sys
 from pathlib import Path
@@ -17,7 +18,9 @@ from harvest.rules import HOME
 
 FOLDER = HOME / "cache"
 PACKAGE = Path(__file__).parent
-MAX_ENTRIES = 5000
+MAX_ENTRIES = 20000
+PRUNE_ONE_IN = 50          # counting the rows on every store is slow, so tidy up now and then
+ready = set()              # databases this process has already set up
 MAX_ENTRY_CHARS = 1_500_000
 
 
@@ -51,9 +54,15 @@ def stamp():
 
 def connect():
     FOLDER.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(FOLDER / "results.sqlite", timeout=2)
+    path = FOLDER / "results.sqlite"
+    # short wait: when several scan processes write at once, losing one cache entry is better than waiting for it
+    db = sqlite3.connect(path, timeout=0.25)
     try:
-        db.execute("CREATE TABLE IF NOT EXISTS r (key TEXT PRIMARY KEY, stamp TEXT, used REAL, body TEXT)")
+        if path not in ready:
+            db.execute("PRAGMA journal_mode=WAL")   # readers and one writer at a time, and no wait for the disk on every file
+            db.execute("CREATE TABLE IF NOT EXISTS r (key TEXT PRIMARY KEY, stamp TEXT, used REAL, body TEXT)")
+            ready.add(path)
+        db.execute("PRAGMA synchronous=NORMAL")
     except sqlite3.Error:
         db.close()   # a damaged file must not leave the handle open
         raise
@@ -95,7 +104,7 @@ def store(key, current, report):
         try:
             with db:
                 db.execute("INSERT OR REPLACE INTO r VALUES (?,?,strftime('%s','now'),?)", (key, current, body))
-                extra = db.execute("SELECT COUNT(*) FROM r").fetchone()[0] - MAX_ENTRIES
+                extra = db.execute("SELECT COUNT(*) FROM r").fetchone()[0] - MAX_ENTRIES if random.randrange(PRUNE_ONE_IN) == 0 else 0
                 if extra > 0:
                     db.execute("DELETE FROM r WHERE key IN (SELECT key FROM r ORDER BY used LIMIT ?)", (extra + MAX_ENTRIES // 10,))
         finally:

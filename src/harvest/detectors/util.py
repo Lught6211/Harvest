@@ -1,5 +1,4 @@
 """Small helpers shared by the detectors."""
-import heapq
 import math
 import re
 from bisect import bisect_right
@@ -29,19 +28,21 @@ class Strings:
     Rules run on `blob`, which is far smaller than the file, so scanning stays fast."""
 
     def __init__(self, data):
-        # lazy and in file order, so a file of hundreds of MB never builds a list of millions of pieces
-        ascii_runs = ((m.start(), m.group()) for m in ASCII_RUN.finditer(data))
-        wide_runs = ((m.start(), m.group().replace(b"\x00", b"")) for m in WIDE_RUN.finditer(data))
+        # plain strings first, then two-byte (UTF-16) strings, each in file order and each with its own size limit,
+        # so a file of hundreds of MB never builds a list of millions of pieces
         self.starts, self.offsets, parts, at = [], [], [], 0
         self.truncated = False
-        for offset, text in heapq.merge(ascii_runs, wide_runs, key=lambda piece: piece[0]):
-            if at > MAX_STRINGS_BYTES:
-                self.truncated = True
-                break
-            self.starts.append(at)
-            self.offsets.append(offset)
-            parts.append(text)
-            at += len(text) + 1
+        for run, limit, wide in ((ASCII_RUN, MAX_STRINGS_BYTES * 2 // 3, False), (WIDE_RUN, MAX_STRINGS_BYTES // 3, True)):
+            end = at + limit
+            for m in run.finditer(data):
+                if at > end:
+                    self.truncated = True
+                    break
+                text = m.group().replace(b"\x00", b"") if wide else m.group()
+                self.starts.append(at)
+                self.offsets.append(m.start())
+                parts.append(text)
+                at += len(text) + 1
         self.blob = b"\n".join(parts)
         self.parts = parts
 

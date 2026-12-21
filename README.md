@@ -29,7 +29,9 @@ It reads files and never runs them. It never writes them to disk and never uses 
     python -m harvest                       # the window: drop a file or folder on it
     python -m harvest.cli <path>            # command line (also: `harvest <path>` after installing)
 
-Command line options: `--format text|json|sarif`, `-o file`, `--fail-on malware|weak|quantum` (exit code 1, for CI), `--version`.
+Command line options: `--format text|json|sarif`, `-o file`, `--fail-on malware|weak|quantum` (exit code 1, for CI), `--top N` (only the N files with the highest malware risk, with rule names: a quick way to look for false alarms in a big clean folder), `--version`.
+
+A scan of 64 or more files uses several worker processes (up to 6) that only read files and talk to the window through local pipes, never the network. Set `HARVEST_WORKERS=1` to use one. Window keys: `Ctrl+O` open file, `Ctrl+Shift+O` open folder, `Ctrl+B` show or hide the file list, `Esc` stop a running scan, `Ctrl+F` filter the file list, `F3` next finding, `Ctrl+plus/minus` text size, `F1` Help (guide, controls, purpose, credits and references). "Mark as safe" remembers a file's fingerprint in `safe_hashes.txt` and puts a tick on it; every finding and the risk number stay visible, and pressing the button again removes the mark. Window size and sort order are kept in `prefs.json`. "Copy result" copies the file name, hash, rule names and notes (not the file) for a bug report.
 
 ### In GitHub (code scanning)
 
@@ -106,7 +108,7 @@ To add a rule, add a `rule(...)` with a `hit` and a `miss` example in `rulebook.
 ## Speed
 
 Results are remembered by file content, name and a fingerprint of Harvest's code, rules, YARA files and advisory database, so scanning an unchanged folder again is fast. Any change to those throws every remembered result away. Turn it off with the environment variable `HARVEST_NO_CACHE=1`. The cache lives in the `cache` folder next to the other Harvest data.
-Big YARA sets are the slow part: each rule is tried on each file, with a 30-second budget per file.
+Big YARA sets are the slow part: each rule is tried on each file, with a 3-second budget per file. `--no-yara` (command line) or `HARVEST_NO_YARA=1` switches YARA off.
 
 ## Limits
 
@@ -117,6 +119,14 @@ Big YARA sets are the slow part: each rule is tried on each file, with a 30-seco
 - Dependency checks need the offline database (`update-advisories`) and an exact version. Ranges such as `^1.2.0`, and files such as `yarn.lock`, `pom.xml` and `Gemfile.lock`, are not read. The database download code has not been tried against the live server.
 - Programs and libraries (.exe, .dll, ELF, Mach-O) up to 500 MB are scanned; only the first 24 MB of text inside is checked. Other files over 20 MB (2 MB for Python) are skipped and listed as skipped.
 - The window was written without a screen to test on; the logic is tested, the look is not.
+
+## Credits
+
+Created and directed by Wan: the idea, the design, what every feature should do, the testing on real Windows machines and virtual machines, and every decision about what ships.
+
+AI (Claude, made by Anthropic) was used as an assisting tool in this project. It wrote and reviewed the code, tests and documentation to Wan's instructions.
+Wan ran the results, reported what was wrong, and decided what to keep. The behaviour is checked by the test suite (`python -m unittest discover -s tests`).
+The same statement, with the standards and references Harvest builds on, is in the window under Help, Credits.
 
 ## License
 

@@ -4,7 +4,7 @@ from pathlib import Path
 
 from harvest import scanner
 
-from helpers import build_pe
+from helpers import INJECTION, build_pe, with_dos_sentence
 
 MB = 1_000_000
 
@@ -47,6 +47,15 @@ class Large(unittest.TestCase):
         data = b"MZ" + bytes(0x3A) + (0x80).to_bytes(4, "little") + bytes(0x40) + b"NE" + bytes(100)
         report = scanner.analyze("old.exe", data)
         self.assertFalse(any(f.rule == "pe.bad-header" for f in report.findings))
+
+    def test_program_carrying_another_program_is_not_called_disguised(self):
+        # installers and drivers carry whole programs; the inner one is checked under a made-up name, which is not a disguise
+        outer = build_pe({"kernel32.dll": ["ExitProcess"]}, is_dll=True, overlay=with_dos_sentence(build_pe({"kernel32.dll": INJECTION})))
+        report = scanner.analyze("carrier.dll", outer)
+        rules = {f.rule for f in report.findings}
+        self.assertIn("hidden.program-plain", rules)
+        self.assertNotIn("file.disguised-program", rules)
+        self.assertIn("malware.inject", rules)
 
 
 if __name__ == "__main__":

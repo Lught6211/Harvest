@@ -154,7 +154,7 @@ VULNERABILITY = [
          r"(?im)^[ \t]*PermitRootLogin\s+yes\b", tags=("CWE-250",),
          hit=["PermitRootLogin yes"], miss=["PermitRootLogin no", "#PermitRootLogin yes"]),
     rule("shell.world-writable", WEAK, "Makes files writable by every user",
-         r"\bchmod\s+(?:-R\s+)?0?777\b", langs=SHELL, tags=("CWE-732",),
+         r"\bchmod\s+(?:-R\s+)?0?777\b", langs=SHELL | {".dockerfile"}, tags=("CWE-732",),
          hit=["chmod -R 777 /var/www"], miss=["chmod 755 run.sh"]),
     rule("shell.host-key-off", WEAK, "Turns off SSH server identity checks",
          r"StrictHostKeyChecking\s*=?\s*no\b", langs=SHELL | CONFIG, tags=("CWE-295",),
@@ -389,4 +389,8 @@ DOTNET = [
          tags=("T1027.002",), weight=10, kinds={"dotnet"}, hit=["Confused by ConfuserEx"], miss=["Confusion matrix"]),
 ]
 
+from harvest.rulebook_more import INFRASTRUCTURE, MORE_MALWARE, MORE_VULNERABILITY  # noqa: E402 (needs the names above)
+
+VULNERABILITY += MORE_VULNERABILITY + INFRASTRUCTURE
+MALWARE += MORE_MALWARE
 BUILTIN = VULNERABILITY + SECRETS + MALWARE + MACROS + DOTNET

@@ -226,7 +226,7 @@ def check(pe, where, data):
         if packer:
             hit(f"section:{s.name}", "SUSPICIOUS", f"Packed with {packer}, which hides the real code", "pe.packer", 25, "T1027.002")
         if s.executable and s.writable:
-            hit(f"section:{s.name}", "SUSPICIOUS", "Has code that can rewrite itself", "pe.rwx", 20, "T1027")
+            hit(f"section:{s.name}", "SUSPICIOUS", "Has code that can rewrite itself", "pe.rwx", 10, "T1027")
         if s.executable and s.rawsize > 512 and s.entropy > 7.2:
             hit(f"section:{s.name}", "SUSPICIOUS", "Code looks packed or encrypted, so it cannot be inspected", "pe.packed-code", 25, "T1027.002")
         if (s.executable or s.writable) and s.rawsize == 0 and s.vsize > 0x10000:

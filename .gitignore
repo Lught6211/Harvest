@@ -13,3 +13,6 @@ samples/challenge/
 yara/
 cache/
 advisories/
+
+prefs.json
+safe_hashes.txt
