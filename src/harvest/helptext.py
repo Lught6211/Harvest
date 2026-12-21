@@ -1,7 +1,5 @@
 """The words in the Help window. Kinds: h heading, p paragraph, b bullet, k (key, what it does), r (title, note, address)."""
 
-AUTHOR = "Wan"
-
 GUIDE = [
     ("h", "Getting started"),
     ("b", "Drop a file or a whole folder on the window, or use Open file / Open folder."),
@@ -70,11 +68,11 @@ PURPOSE = [
 
 CREDITS = [
     ("h", "Credits"),
-    ("p", f"Created and directed by {AUTHOR}: the idea, the design, what every feature should do, the testing on real Windows machines and virtual machines, "
+    ("p", "I designed and directed Harvest: the idea, what every feature should do, the testing on real Windows machines and virtual machines, "
           "and every decision about what ships."),
     ("h", "AI assistance"),
     ("p", "AI (Claude, made by Anthropic) was used as an assisting tool in this project. It wrote and reviewed the code, tests and documentation "
-          f"to {AUTHOR}'s instructions. {AUTHOR} ran the results, reported what was wrong, and decided what to keep. "
+          "to my instructions. I ran the results, reported what was wrong, and decided what to keep. "
           "The behaviour is checked by the test suite."),
     ("h", "References"),
     ("p", "The ideas, formats and standards Harvest builds on. Addresses are shown as text so you can copy them; Harvest never opens them."),

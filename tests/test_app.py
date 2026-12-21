@@ -259,7 +259,7 @@ class Window(unittest.TestCase):
         credits = [i for i, (name, _c) in enumerate(self.module.Help.__init__.__globals__["TABS"]) if name == "Credits"][0]
         self.app.help.select(credits)
         text = self.app.help.text.text()
-        self.assertIn("Wan", text)
+        self.assertIn("I designed", text)
         self.assertIn("AI (Claude", text)
         self.app.escape()
         self.assertFalse(self.app.help.is_open)

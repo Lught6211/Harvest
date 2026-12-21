@@ -122,10 +122,10 @@ Big YARA sets are the slow part: each rule is tried on each file, with a 3-secon
 
 ## Credits
 
-Created and directed by Wan: the idea, the design, what every feature should do, the testing on real Windows machines and virtual machines, and every decision about what ships.
+I designed and directed Harvest: the idea, what every feature should do, the testing on real Windows machines and virtual machines, and every decision about what ships.
 
-AI (Claude, made by Anthropic) was used as an assisting tool in this project. It wrote and reviewed the code, tests and documentation to Wan's instructions.
-Wan ran the results, reported what was wrong, and decided what to keep. The behaviour is checked by the test suite (`python -m unittest discover -s tests`).
+AI (Claude, made by Anthropic) was used as an assisting tool in this project. It wrote and reviewed the code, tests and documentation to my instructions.
+I ran the results, reported what was wrong, and decided what to keep. The behaviour is checked by the test suite (`python -m unittest discover -s tests`).
 The same statement, with the standards and references Harvest builds on, is in the window under Help, Credits.
 
 ## License
