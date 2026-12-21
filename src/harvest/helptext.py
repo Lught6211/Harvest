@@ -68,12 +68,8 @@ PURPOSE = [
 
 CREDITS = [
     ("h", "Credits"),
-    ("p", "I designed and directed Harvest: the idea, what every feature should do, the testing on real Windows machines and virtual machines, "
-          "and every decision about what ships."),
-    ("h", "AI assistance"),
-    ("p", "AI (Claude, made by Anthropic) was used as an assisting tool in this project. It wrote and reviewed the code, tests and documentation "
-          "to my instructions. I ran the results, reported what was wrong, and decided what to keep. "
-          "The behaviour is checked by the test suite."),
+    ("p", "I designed, directed and tested Harvest."),
+    ("p", "AI (Claude, made by Anthropic) was used as an assisting tool in this project."),
     ("h", "References"),
     ("p", "The ideas, formats and standards Harvest builds on. Addresses are shown as text so you can copy them; Harvest never opens them."),
     ("r", ("MITRE ATT&CK", "technique ids (T1059 ...) on malware findings", "attack.mitre.org")),
