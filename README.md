@@ -31,7 +31,7 @@ It reads files and never runs them. It never writes them to disk and never uses 
 
 Command line options: `--format text|json|sarif`, `-o file`, `--fail-on malware|weak|quantum` (exit code 1, for CI), `--top N` (only the N files with the highest malware risk, with rule names: a quick way to look for false alarms in a big clean folder), `--version`.
 
-A scan of 64 or more files uses several worker processes (up to 6) that only read files and talk to the window through local pipes, never the network. Set `HARVEST_WORKERS=1` to use one. Window keys: `Ctrl+O` open file, `Ctrl+Shift+O` open folder, `Ctrl+B` show or hide the file list, `Esc` stop a running scan, `Ctrl+F` filter the file list, `F3` next finding, `Ctrl+plus/minus` text size, `F1` Help (guide, controls, purpose, credits and references). "Mark as safe" remembers a file's fingerprint in `safe_hashes.txt` and puts a tick on it; every finding and the risk number stay visible, and pressing the button again removes the mark. Window size and sort order are kept in `prefs.json`. "Copy result" copies the file name, hash, rule names and notes (not the file) for a bug report.
+A scan of 64 or more files uses several worker processes (up to 6) that only read files and talk to the window through local pipes, never the network. Set `HARVEST_WORKERS=1` to use one. Window keys: `Ctrl+O` open file, `Ctrl+Shift+O` open folder, `Ctrl+B` show or hide the file list, `Esc` stop a running scan, `Ctrl+F` filter the file list, `F3` next finding, `Ctrl+plus/minus` text size, `F1` Help (guide, controls, purpose and references). "Mark as safe" remembers a file's fingerprint in `safe_hashes.txt` and puts a tick on it; every finding and the risk number stay visible, and pressing the button again removes the mark. Window size and sort order are kept in `prefs.json`. "Copy result" copies the file name, hash, rule names and notes (not the file) for a bug report.
 
 ### In GitHub (code scanning)
 
@@ -120,12 +120,9 @@ Big YARA sets are the slow part: each rule is tried on each file, with a 3-secon
 - Programs and libraries (.exe, .dll, ELF, Mach-O) up to 500 MB are scanned; only the first 24 MB of text inside is checked. Other files over 20 MB (2 MB for Python) are skipped and listed as skipped.
 - The window was written without a screen to test on; the logic is tested, the look is not.
 
-## Credits
+## Disclaimer
 
-I designed, directed and tested Harvest.
-
-AI (Claude, made by Anthropic) was used as an assisting tool in this project.
-The same statement, with the standards and references Harvest builds on, is in the window under Help, Credits.
+AI was used as an assisting tool in this project.
 
 ## License
 

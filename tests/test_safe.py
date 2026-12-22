@@ -60,11 +60,9 @@ class Words(unittest.TestCase):
         self.assertIn("virustotal.com", text)
 
     def test_help_has_four_tabs_credit_and_ai_statement(self):
-        self.assertEqual([name for name, _ in helptext.TABS], ["Guide", "Controls", "Purpose", "Credits"])
+        self.assertEqual([name for name, _ in helptext.TABS], ["Guide", "Controls", "Purpose", "References"])
         text = " ".join(str(v) for _name, content in helptext.TABS for _kind, v in content)
-        self.assertIn("I designed", text)
-        self.assertIn("AI (Claude", text)
-        self.assertIn("assisting tool", text)
+        self.assertIn("AI was used as an assisting tool in this project.", text)
         self.assertIn("NIST", text)
 
     def test_every_help_row_has_a_known_kind(self):

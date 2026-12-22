@@ -256,11 +256,10 @@ class Window(unittest.TestCase):
         self.app.show_help()
         self.assertTrue(self.app.help.is_open)
         self.assertTrue(prefs.load() == {} and self.app.prefs["seen_help"])
-        credits = [i for i, (name, _c) in enumerate(self.module.Help.__init__.__globals__["TABS"]) if name == "Credits"][0]
-        self.app.help.select(credits)
+        refs = [i for i, (name, _c) in enumerate(self.module.Help.__init__.__globals__["TABS"]) if name == "References"][0]
+        self.app.help.select(refs)
         text = self.app.help.text.text()
-        self.assertIn("I designed", text)
-        self.assertIn("AI (Claude", text)
+        self.assertIn("AI was used as an assisting tool in this project.", text)
         self.app.escape()
         self.assertFalse(self.app.help.is_open)
 

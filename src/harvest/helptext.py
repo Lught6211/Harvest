@@ -67,9 +67,8 @@ PURPOSE = [
 ]
 
 CREDITS = [
-    ("h", "Credits"),
-    ("p", "I designed, directed and tested Harvest."),
-    ("p", "AI (Claude, made by Anthropic) was used as an assisting tool in this project."),
+    ("h", "Disclaimer"),
+    ("p", "AI was used as an assisting tool in this project."),
     ("h", "References"),
     ("p", "The ideas, formats and standards Harvest builds on. Addresses are shown as text so you can copy them; Harvest never opens them."),
     ("r", ("MITRE ATT&CK", "technique ids (T1059 ...) on malware findings", "attack.mitre.org")),
@@ -88,4 +87,4 @@ CREDITS = [
     ("r", ("Import hashing (imphash)", "grouping programs into families by their imports (Mandiant)", "cloud.google.com/blog/topics/threat-intelligence/tracking-malware-import-hashing")),
 ]
 
-TABS = (("Guide", GUIDE), ("Controls", CONTROLS), ("Purpose", PURPOSE), ("Credits", CREDITS))
+TABS = (("Guide", GUIDE), ("Controls", CONTROLS), ("Purpose", PURPOSE), ("References", CREDITS))

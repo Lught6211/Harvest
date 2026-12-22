@@ -104,7 +104,7 @@ TIPS = {
     "Export": "Save all listed results as a report file (.json, or .sarif for code-review tools).",
     "Copy result": "Copy this file's result as text: name, fingerprint, risk and findings. File contents are not copied.",
     "Copy for AI": "Copy a safe summary (hashes, import names, short strings with secrets removed) to paste into an AI chat. Read it first.",
-    "Help": "Guide, keyboard shortcuts, what Harvest is for, credits and references (F1).",
+    "Help": "Guide, keyboard shortcuts, what Harvest is for, and references (F1).",
 }
 
 
