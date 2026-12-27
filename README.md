@@ -11,13 +11,16 @@ It reads files and never runs them. It never writes them to disk and never uses 
 | Area | How |
 |---|---|
 | Cryptography | Python is read by structure (aliases, constants, modes, key sizes, IVs, salts, iteration counts, post-quantum libraries). Other languages are checked by tested text rules. |
-| Quantum risk | RSA, ECC, DH and similar are marked "quantum risk" (safe today, broken by a future quantum computer). ML-KEM and ML-DSA count as good. Certificates are read for their key and hash type. |
+| Quantum risk | RSA, ECC, DH and similar are marked "quantum risk" (safe today, broken by a future quantum computer). ML-KEM and ML-DSA count as good. Certificates are read for their key and hash type, and also checked for expiry, not-yet-valid and self-signed. |
 | Insecure code | Python: `eval`/`exec`, shell calls, `pickle`, `yaml.load`, SQL built from strings, TLS checks turned off, weak randomness for secrets, unsafe temp files and more. Other languages: injection, weak TLS, hard-coded secrets and more. |
+| Hardcoded secrets | Python is read by structure (a value assigned to a password/key/token-shaped name). Every other language gets a text+entropy check: the same kind of name assigned a high-entropy quoted value, with placeholders like `changeme` or `your-api-key` ignored. |
 | Input to danger | Python (inside one function) and JavaScript (inside one file): web request data, network data, typed input and command-line arguments are followed to shell commands, `eval`, SQL text, file paths, `pickle`, outgoing requests, templates and redirects. Values cleaned by `int()`, `shlex.quote`, `basename`, `escape` and similar are dropped. A value passed to another function is not followed. |
 | Hidden characters | Text-direction tricks in source code ("Trojan Source") are flagged, and every hidden character is shown as ‹U+XXXX› in the window. |
-| Programs (.exe, .dll) | Real PE parsing: sections, imports, import hash, entry point, packers, overlay, entropy. Windows API names count more when the program really imports them. |
-| Malware behaviour | 75+ rules mapped to MITRE ATT&CK (injection, ransomware, credential theft, persistence, defence evasion, downloaders and more). A 0 to 100 risk score adds up independent signs. |
-| Libraries with known flaws | Exact versions in `requirements.txt`, `package-lock.json`, `package.json`, `Pipfile.lock`, `poetry.lock`, `Cargo.lock` and `go.mod` are looked up in an offline copy of the OSV database. Known-malicious packages show as known malware. Build the database once with `python -m harvest.learn update-advisories` (the only step that uses the network). |
+| Programs (.exe, .dll) | Real PE parsing: sections, imports, import hash, entry point, packers, overlay, entropy, TLS callbacks (anti-debug). Windows API names count more when the program really imports them, including combinations such as process injection, credential dumping, keylogging and killing antivirus/EDR processes. |
+| Linux / macOS programs (ELF, Mach-O) | Binary hardening flags: NX stack, RELRO, PIE, stack canary (ELF); PIE, code signature, encrypted segments (Mach-O, 64-bit only). Packer markers (UPX and similar) on ELF. |
+| Server and system config | `sshd_config`: root login, password authentication and empty passwords allowed. Windows `.reg` files: a program added to the Run key (auto-start persistence). |
+| Malware behaviour | 90+ rules and structural checks mapped to MITRE ATT&CK (injection, ransomware, credential theft, persistence, defence evasion, downloaders, fileless execution, LOLBins, shellcode stubs and more). A 0 to 100 risk score adds up independent signs. |
+| Libraries with known flaws | Exact versions in `requirements.txt`, `package-lock.json`, `package.json`, `yarn.lock`, `Pipfile.lock`, `poetry.lock`, `Cargo.lock`, `go.mod`, `go.sum` and `Gemfile.lock` are looked up in an offline copy of the OSV database (PyPI, npm, Go, crates.io, RubyGems). Known-malicious packages show as known malware. Build the database once with `python -m harvest.learn update-advisories` (the only step that uses the network). |
 | Office macros | The VBA code is read out of old Office files and `vbaProject.bin` (also inside .docx/.xlsm), shown in the window and checked: auto-run, launching programs, downloads, PowerShell, character-by-character obfuscation, shellcode APIs. |
 | .NET programs | Names and text constants are read from the metadata and checked (loaders, download-and-run, AMSI bypass, obfuscators). The code itself is not decompiled. |
 | Disguise | Double extensions, reversed-text file names, wrong extensions. Programs hidden inside other files (plain, XOR, base64, hex) and inside zip files are unpacked in memory and checked. |
@@ -89,7 +92,7 @@ jobs:
         scanner.py            reads one file, runs every check, builds the report
         rules.py, rulebook.py rule engine, and the built-in rules (each has examples that tests check)
         learn.py              marking malware, AI helper, rule approval
-        detectors/            crypto, python_risks, pe, deobfuscate, file_structure, certs, malware, hardcoded_secrets
+        detectors/            crypto, python_risks, pe, elf, macho, deobfuscate, file_structure, certs, malware, hardcoded_secrets
     tests/  tools/  samples/  scripts/
 
 To add a rule, add a `rule(...)` with a `hit` and a `miss` example in `rulebook.py` and run the tests.
@@ -115,8 +118,10 @@ Big YARA sets are the slow part: each rule is tried on each file, with a 3-secon
 - Weights behind the risk score are hand-set estimates, not measured on a large set of real files.
   Use the number to decide what to look at first, not as proof.
 - Not checked: .NET code (names and text constants only, no decompiling), macros in the newer encrypted or p-code-only form, multi-byte XOR keys,
-  7z, rar and tar archives, certificate validity, delay-load imports. Languages other than Python get text rules only. YARA support is a subset (see above).
-- Dependency checks need the offline database (`update-advisories`) and an exact version. Ranges such as `^1.2.0`, and files such as `yarn.lock`, `pom.xml` and `Gemfile.lock`, are not read. The database download code has not been tried against the live server.
+  7z, rar and tar archives, delay-load imports. Languages other than Python get text rules only. YARA support is a subset (see above).
+- Dependency checks need the offline database (`update-advisories`) and an exact version. Ranges such as `^1.2.0` are not read (the lockfile is, where Harvest has a reader for it). `pom.xml` is not read: Maven versions are often a `${property}` that needs the whole project (and its parent POMs) resolved to know the real value, which a single-file reader can't do correctly. The database download code has not been tried against the live server.
+- Mach-O: only the current 64-bit little-endian format is read (every current Intel/ARM Mac binary). The old 32-bit and big-endian forms, and fat/universal binaries, are left unparsed rather than guessed at — this project has no Mac to test a real sample against, so the 64-bit reader itself was checked only against hand-built fixtures, not a real macOS binary.
+- Not attempted: a full APK/AndroidManifest/DEX parser for Android malware, and unpacking NSIS/Inno Setup installers to scan what they contain — both are large projects of their own.
 - Programs and libraries (.exe, .dll, ELF, Mach-O) up to 500 MB are scanned; only the first 24 MB of text inside is checked. Other files over 20 MB (2 MB for Python) are skipped and listed as skipped.
 - The window was written without a screen to test on; the logic is tested, the look is not.
 

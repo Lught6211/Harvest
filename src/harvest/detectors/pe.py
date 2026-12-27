@@ -54,6 +54,7 @@ class Pe:
     damaged: str = ""
     managed: bool = False                           # .NET: the real code is not in the import table
     clr: tuple = (0, 0)                             # .NET header (rva, size)
+    tls_callback: bool = False                      # a TLS callback runs before main(); normal compilers rarely emit one
 
     @property
     def names(self):
@@ -132,6 +133,30 @@ def _parse(data, start, pe):
     pe.managed = "mscoree.dll" in {d.lower() for d in pe.imports}
     if len(directories) > 14 and directories[14][0]:
         pe.clr = directories[14]
+    if len(directories) > 9 and directories[9][0]:
+        pe.tls_callback = _has_tls_callback(data, pe, opt, is64, directories[9][0])
+
+
+def _has_tls_callback(data, pe, opt, is64, tls_rva):
+    """True if the TLS directory points at a non-empty callback array. A TLS callback runs before main() and
+    before most hooks, so attackers (and packers) use it; ordinary compiled code almost never has one.
+    shortcut: only the first callback pointer is checked, not the whole null-terminated array."""
+    try:
+        base_off = opt + (24 if is64 else 28)
+        image_base = struct.unpack_from("<Q" if is64 else "<I", data, base_off)[0]
+        tls_off = rva_to_offset(pe, tls_rva)
+        if tls_off < 0:
+            return False
+        width = 8 if is64 else 4
+        callbacks_va = int.from_bytes(data[tls_off + 3 * width:tls_off + 4 * width], "little")
+        if not callbacks_va:
+            return False
+        callbacks_off = rva_to_offset(pe, callbacks_va - image_base)
+        if callbacks_off < 0:
+            return False
+        return int.from_bytes(data[callbacks_off:callbacks_off + width], "little") != 0
+    except (struct.error, IndexError, OverflowError):
+        return False
 
 
 def rva_to_offset(pe, rva):
@@ -212,12 +237,51 @@ def describe(pe, size):
     return lines, where
 
 
+# Each entry: id, advice, groups, weight, tags. A group is alternative names (any one counts); every group must
+# have a match for the combo to fire. One name alone is often innocent (a debugger, a game, a backup tool); the
+# combination is what known attack techniques actually need. Weighted lower when legitimate software also does this.
+IMPORT_COMBOS = [
+    ("pe.inject-remote-thread", "Can write code into another running program and start a thread there (classic process injection)",
+     [("OpenProcess",), ("VirtualAllocEx",), ("WriteProcessMemory",), ("CreateRemoteThread", "CreateRemoteThreadEx", "NtCreateThreadEx", "RtlCreateUserThread")],
+     45, "T1055.002"),
+    ("pe.inject-thread-context", "Can rewrite another thread's registers while it is paused, a way to redirect it to run other code",
+     [("GetThreadContext",), ("SetThreadContext",), ("SuspendThread", "ResumeThread")], 35, "T1055.003"),
+    ("pe.inject-apc", "Can queue code to run inside another thread (APC injection), a way to dodge tools that only watch for new threads",
+     [("OpenThread", "OpenProcess"), ("QueueUserAPC",), ("VirtualAllocEx", "WriteProcessMemory")], 40, "T1055.004"),
+    ("pe.process-hollowing", "Can start a program suspended, erase its memory and refill it with other code (process hollowing)",
+     [("NtUnmapViewOfSection", "ZwUnmapViewOfSection"), ("WriteProcessMemory",), ("SetThreadContext",), ("ResumeThread",)], 50, "T1055.012"),
+    ("pe.credential-dump", "Can dump another process's memory, the way passwords are stolen from the login service (lsass.exe)",
+     [("OpenProcess",), ("MiniDumpWriteDump",)], 55, "T1003.001"),
+    ("pe.keylogger", "Watches every keystroke on the computer, not just its own window",
+     [("SetWindowsHookExA", "SetWindowsHookExW"), ("GetAsyncKeyState", "GetKeyState", "GetKeyboardState")], 40, "T1056.001"),
+    ("pe.raise-privilege", "Turns on extra account privileges for itself, a step before a privileged attack",
+     [("OpenProcessToken",), ("LookupPrivilegeValueA", "LookupPrivilegeValueW"), ("AdjustTokenPrivileges",)], 25, "T1134"),
+    ("pe.install-service", "Can install and start a Windows service by itself, a common way to run at every startup",
+     [("OpenSCManagerA", "OpenSCManagerW"), ("CreateServiceA", "CreateServiceW"), ("StartServiceA", "StartServiceW")], 30, "T1543.003"),
+    ("pe.mass-encrypt-files", "Can walk through files and encrypt and delete them, the pattern ransomware uses",
+     [("FindFirstFileW", "FindFirstFileA"), ("FindNextFileW", "FindNextFileA"), ("CryptEncrypt", "BCryptEncrypt"), ("DeleteFileW", "DeleteFileA", "MoveFileW")],
+     50, "T1486"),
+    ("pe.anti-debug", "Checks whether it is being watched by a debugger and can act differently or quit if so",
+     [("IsDebuggerPresent", "CheckRemoteDebuggerPresent", "NtQueryInformationProcess"), ("TerminateProcess", "ExitProcess")], 15, "T1622", "T1497.001"),
+    ("pe.kill-process", "Can list every running process and end one by name, a way to shut down antivirus or security tools",
+     [("CreateToolhelp32Snapshot", "EnumProcesses"), ("OpenProcess",), ("TerminateProcess",)], 30, "T1562.001"),
+]
+
+
 def check(pe, where, data):
     """Findings about how the program is built. `line` is a line of describe()'s text."""
     hits = []
 
     def hit(key, label, advice, rule, weight, *tags):
         hits.append(Finding(where.get(key, where["file"]), label, advice, rule, tags, weight))
+
+    names = set(pe.names)
+    for rule, advice, groups, weight, *tags in IMPORT_COMBOS:
+        if all(any(name in names for name in group) for group in groups):
+            hit("imports", "SUSPICIOUS", advice, rule, weight, *tags)
+    if pe.tls_callback:
+        hit("file", "SUSPICIOUS", "Runs code of its own before the program's normal starting point (a TLS callback), "
+            "a trick used by packers and anti-debug tricks", "pe.tls-callback", 20, "T1027.002")
 
     if pe.damaged:
         hit("file", "SUSPICIOUS", f"Damaged or deliberately malformed Windows program ({pe.damaged})", "pe.malformed", 15)

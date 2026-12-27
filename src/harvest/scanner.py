@@ -12,11 +12,11 @@ from pathlib import Path
 
 from harvest import rules as rule_engine
 from harvest import advisories, cache, safe, yara
-from harvest.detectors import certs, deobfuscate, dotnet, macros, taint
+from harvest.detectors import certs, deobfuscate, dotnet, elf, macho, macros, taint
 from harvest.detectors import pe as pe_reader
 from harvest.detectors.crypto import find_crypto
 from harvest.detectors.file_structure import check_name, check_ole, read_zip, sniff
-from harvest.detectors.hardcoded_secrets import find_secrets
+from harvest.detectors.hardcoded_secrets import find_secrets, find_secrets_text
 from harvest.detectors.malware import check_identity
 from harvest.detectors.pyast import Names
 from harvest.detectors.python_risks import find_risks
@@ -165,6 +165,10 @@ def scan_text(name, ext, data, kind, ctx, depth, notes):
             hits += [Finding(*item) for item in taint.find_js_flows(code)]
         if ext in rule_engine.C_STYLE | rule_engine.HASH_STYLE:
             notes.append("Not a Python file: text patterns only, so a match is a hint, not proof")
+        secrets = [Finding(*item) for item in find_secrets_text(data)]
+        if secrets:
+            at = line_numbers(data, [f.line for f in secrets])
+            hits += [f._replace(line=at[f.line]) for f in secrets]
     if b"BEGIN CERTIFICATE" in data:
         at = line_numbers(data, [data.find(b"BEGIN CERTIFICATE")])
         hits += [f._replace(line=next(iter(at.values()))) for f in certs.check_certificate(data)]
@@ -289,8 +293,10 @@ def scan_binary(name, ext, data, kind, ctx, depth, notes):
         offset, text = strings.piece(f.line)
         lines.append(f"0x{offset:08X}  {snippet(text)}")
         hits.append(weigh_api(f._replace(line=len(lines)), False))
-    if kind == "elf" and b"UPX!" in data[:4096]:
-        hits.append(Finding(1, "SUSPICIOUS", "Packed with UPX, which hides the real code", "elf.upx", ("T1027.002",), 25))
+    if kind == "elf":
+        hits += elf.check(data)
+    if kind == "macho":
+        hits += macho.check(data)
     if kind == "ole":
         hits += [f._replace(line=1) for f in check_ole(data)]
         hits += read_macros(data, lines, ctx, notes)
@@ -353,7 +359,8 @@ def is_rule_list(data):
 
 
 NAMED_FILES = {"dockerfile": ".dockerfile", "containerfile": ".dockerfile", "jenkinsfile": ".groovy", "gemfile": ".rb",
-               "rakefile": ".rb", "vagrantfile": ".rb", "makefile": ".sh", "pkgbuild": ".sh"}  # names with no extension
+               "rakefile": ".rb", "vagrantfile": ".rb", "makefile": ".sh", "pkgbuild": ".sh",
+               "sshd_config": ".sshd_config"}  # names with no extension
 
 
 def analyze(path, data, depth=0, ctx=None):

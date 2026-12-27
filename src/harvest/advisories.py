@@ -1,5 +1,5 @@
-"""Known-vulnerable libraries. Reads dependency lists (requirements.txt, package-lock.json, Pipfile.lock,
-poetry.lock, Cargo.lock, go.mod) and looks each pinned version up in an offline copy of the OSV advisory database.
+"""Known-vulnerable libraries. Reads dependency lists (requirements.txt, package-lock.json, yarn.lock, Pipfile.lock,
+poetry.lock, Cargo.lock, go.mod, go.sum, Gemfile.lock) and looks each pinned version up in an offline copy of the OSV advisory database.
 
 Checking never uses the network: the database is a local file made by `harvest-learn update-advisories`.
 No database, or no pinned version, means NOT CHECKED. It never means safe."""
@@ -14,7 +14,7 @@ from harvest.model import Finding
 from harvest.rules import HOME
 
 FOLDER = HOME / "advisories"
-ECOSYSTEMS = ("PyPI", "npm", "Go", "crates.io")
+ECOSYSTEMS = ("PyPI", "npm", "Go", "crates.io", "RubyGems")
 MAX_PACKAGES = 5000
 MAX_PER_PACKAGE = 5          # advisories listed for one package; the rest are counted
 MAX_FINDINGS = 300
@@ -22,8 +22,8 @@ MAX_MEMBER_BYTES = 5_000_000  # one advisory file inside the downloaded zip
 MAX_MEMBERS = 2_000_000
 FIRST = ((), (0, 0))         # sorts before every real version
 
-LOCKS = {"package-lock.json": "npm", "package.json": "npm", "pipfile.lock": "PyPI", "poetry.lock": "PyPI",
-         "cargo.lock": "crates.io", "go.mod": "Go"}
+LOCKS = {"package-lock.json": "npm", "package.json": "npm", "yarn.lock": "npm", "pipfile.lock": "PyPI", "poetry.lock": "PyPI",
+         "cargo.lock": "crates.io", "go.mod": "Go", "go.sum": "Go", "gemfile.lock": "RubyGems"}
 
 
 def ecosystem_of(name):
@@ -95,6 +95,33 @@ def read_toml_lock(text):
             if isinstance(p, dict) and isinstance(p.get("name"), str) and isinstance(p.get("version"), str)], 0
 
 
+def read_yarn_lock(text):
+    """Yarn's lock file: blocks of one or more quoted specs, then an indented `version "x.y.z"` line.
+    shortcut: the package name comes from the block's first spec only; every spec in a block names the same package."""
+    found = []
+    for block in text.split("\n\n"):
+        head = block.split("\n", 1)[0]
+        name = re.match(r'"?(@[^/"]+/[^@"]+|[^@"]+)@', head)
+        version = re.search(r'^\s+version\s+"([^"]+)"', block, re.M)
+        if name and version:
+            found.append((name.group(1), version.group(1)))
+    return found, 0
+
+
+def read_go_sum(text):
+    found = []
+    for line in text.split("\n"):
+        parts = line.split()
+        if len(parts) >= 3:
+            found.append((parts[0], parts[1].removesuffix("/go.mod")))
+    return found, 0
+
+
+def read_gemfile_lock(text):
+    """Bundler lists every resolved gem, direct and transitive, indented exactly 4 spaces under `specs:`."""
+    return [(m.group(1), m.group(2)) for m in re.finditer(r"^ {4}([A-Za-z0-9_.-]+) \(([^)]+)\)$", text, re.M)], 0
+
+
 def read_go_mod(text):
     found, inside = [], False
     for line in text.split("\n"):
@@ -111,7 +138,8 @@ def read_go_mod(text):
 
 
 READERS = {"requirements": read_requirements, "package-lock.json": read_package_lock, "package.json": read_package_json,
-           "pipfile.lock": read_pipfile_lock, "poetry.lock": read_toml_lock, "cargo.lock": read_toml_lock, "go.mod": read_go_mod}
+           "yarn.lock": read_yarn_lock, "pipfile.lock": read_pipfile_lock, "poetry.lock": read_toml_lock,
+           "cargo.lock": read_toml_lock, "go.mod": read_go_mod, "go.sum": read_go_sum, "gemfile.lock": read_gemfile_lock}
 
 
 def packages(name, text):
