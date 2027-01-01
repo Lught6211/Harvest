@@ -54,18 +54,39 @@ QUANTUM_FAMILY = {"py.rsa": "RSA", "crypto.rsa": "RSA", "cert.rsa-key": "RSA",
 QUANTUM_REPLACEMENT = {"RSA": "ML-KEM (key exchange) or ML-DSA (signatures)",
                        "Elliptic curve (ECDH/ECDSA)": "ML-KEM (key exchange) or ML-DSA (signatures)",
                        "DSA/ECDSA signature": "ML-DSA", "Diffie-Hellman": "ML-KEM", "Ed25519 signature": "ML-DSA"}
+# NIST's draft transition timeline (SP 800-131A Rev.3 / CNSA 2.0): these algorithms are slated to be
+# deprioritized after 2030 and disallowed after 2035. Not yet final -- a hedge, not a guarantee.
+NIST_DEADLINE = {family: "NIST draft guidance: deprioritize after 2030, disallow after 2035 (SP 800-131A Rev.3 / CNSA 2.0)"
+                 for family in ("RSA", "Elliptic curve (ECDH/ECDSA)", "DSA/ECDSA signature", "Diffie-Hellman")}
+SENSITIVE_MARKERS = ("cert", "key", "pem", "pfx", "p12", "secret", "credential", "id_rsa", "signing", "prod")
 MAX_SPOTS_SHOWN = 20
+
+
+def _bits(tags):
+    """The key/curve size carried in a finding's tags as "bits:N" (see detectors/crypto.py), or None if unknown."""
+    return next((int(t[5:]) for t in tags if t.startswith("bits:")), None)
+
+
+def _sensitive(path):
+    """shortcut: filename/path keyword heuristic, not real data-flow -- flags likely long-lived-secret material
+    (certs, keys, prod config) so it's triaged first; a false negative just loses the priority boost, not the finding."""
+    lower = path.lower()
+    return any(marker in lower for marker in SENSITIVE_MARKERS)
 
 
 def to_quantum_report(reports, root="."):
     """A standalone migration checklist: every quantum-risk algorithm found, grouped by family, with where it is
     and what NIST-standardised post-quantum algorithm to move to. Separate from the malware score on purpose --
-    this is safe today, not an emergency, and is planning material rather than a finding to fix now."""
+    this is safe today, not an emergency, and is planning material rather than a finding to fix now.
+    Within each family, spots touching likely long-lived secrets are listed first, then by key/curve size
+    (smaller breaks sooner), where either is known."""
     by_family = {}
     for r in reports:
         for f in r.findings:
             if f.label == "QUANTUM RISK":
-                by_family.setdefault(QUANTUM_FAMILY.get(f.rule, f.rule or "Other"), []).append((relative(r.path, root), f.line))
+                path = relative(r.path, root)
+                family = QUANTUM_FAMILY.get(f.rule, f.rule or "Other")
+                by_family.setdefault(family, []).append((path, f.line, _bits(f.tags), _sensitive(path)))
     total = sum(len(spots) for spots in by_family.values())
     lines = ["QUANTUM-RISK MIGRATION REPORT", "",
              "Every algorithm here is safe against today's computers; a future quantum computer could break it.",
@@ -74,18 +95,42 @@ def to_quantum_report(reports, root="."):
         lines.append("No quantum-risk cryptography found.")
         return "\n".join(lines)
     for family in sorted(by_family, key=lambda name: -len(by_family[name])):
-        spots = sorted(by_family[family])
-        files = {path for path, _ in spots}
+        spots = sorted(by_family[family], key=lambda s: (not s[3], s[2] if s[2] is not None else 1 << 30, s[0], s[1]))
+        files = {path for path, *_ in spots}
         lines.append(f"{family} -- {len(spots)} spot(s) in {len(files)} file(s)")
         lines.append(f"  replace with: {QUANTUM_REPLACEMENT.get(family, 'a post-quantum algorithm')}")
-        for path, line in spots[:MAX_SPOTS_SHOWN]:
-            lines.append(f"    {path}:{line}")
+        if family in NIST_DEADLINE:
+            lines.append(f"  timeline: {NIST_DEADLINE[family]}")
+        for path, line, bits, sensitive in spots[:MAX_SPOTS_SHOWN]:
+            marks = [m for m in (f"{bits}-bit" if bits else "", "sensitive path" if sensitive else "") if m]
+            lines.append(f"    {path}:{line}" + (f"  ({', '.join(marks)})" if marks else ""))
         if len(spots) > MAX_SPOTS_SHOWN:
             lines.append(f"    ... and {len(spots) - MAX_SPOTS_SHOWN} more")
         lines.append("")
-    all_files = {path for spots in by_family.values() for path, _ in spots}
+    all_files = {path for spots in by_family.values() for path, *_ in spots}
     lines.append(f"TOTAL: {total} spot(s) across {len(all_files)} file(s), {len(by_family)} algorithm famil{'y' if len(by_family) == 1 else 'ies'}")
     return "\n".join(lines)
+
+
+def to_quantum_sbom(reports, root="."):
+    """A CycloneDX-shaped cryptographic bill of materials: one cryptographic-asset component per quantum-risk
+    finding, in CycloneDX's crypto-asset shape (bomFormat/cryptoProperties). Hand-written from the public spec,
+    not checked against CycloneDX's schema validator -- run it through one before feeding a strict consumer."""
+    components = []
+    for r in reports:
+        for f in r.findings:
+            if f.label != "QUANTUM RISK":
+                continue
+            bits = _bits(f.tags)
+            components.append({
+                "type": "cryptographic-asset",
+                "name": QUANTUM_FAMILY.get(f.rule, f.rule or "Other"),
+                "cryptoProperties": {"assetType": "algorithm",
+                                     "algorithmProperties": {"primitive": "unknown", "nistQuantumSecurityLevel": 0,
+                                                             **({"parameterSetIdentifier": str(bits)} if bits else {})}},
+                "evidence": {"occurrences": [{"location": f"{relative(r.path, root)}:{f.line}"}]},
+            })
+    return json.dumps({"bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1, "components": components}, indent=2)
 
 
 def to_sarif(reports, root="."):

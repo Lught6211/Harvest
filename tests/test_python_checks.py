@@ -50,6 +50,20 @@ class Crypto(unittest.TestCase):
         for source, rule in cases.items():
             self.assertEqual(rules(source), [rule], source)
 
+    def test_quantum_key_size_tag(self):
+        """The quantum-risk migration report (report.py) ranks by this "bits:N" tag -- see crypto.py's _with_bits."""
+        tree = ast.parse("rsa.generate_private_key(65537, 4096)")
+        tags = [item[4] for item in find_crypto(tree, Names(tree)) if item[3] == "py.rsa"]
+        self.assertEqual(tags, [("CWE-327", "bits:4096")])
+
+        tree = ast.parse("from cryptography.hazmat.primitives.asymmetric import ec\nec.generate_private_key(ec.SECP384R1())")
+        tags = [item[4] for item in find_crypto(tree, Names(tree)) if item[3] == "py.ec"]
+        self.assertEqual(tags, [("bits:384",)])
+
+        tree = ast.parse("ed25519.Ed25519PrivateKey.generate()")
+        tags = [item[4] for item in find_crypto(tree, Names(tree)) if item[3] == "py.dsa"]
+        self.assertEqual(tags, [()])  # no size argument to read -- no tag, not a wrong one
+
     def test_strong(self):
         cases = {"import hashlib\nhashlib.sha256(b'x')": ["py.sha2"], "import hashlib\nhashlib.new('sha512')": ["py.sha2"],
                  "from cryptography.hazmat.primitives.ciphers.aead import AESGCM\nAESGCM(k)": ["py.aead"],

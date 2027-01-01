@@ -1,7 +1,7 @@
 """Finds strong, weak and quantum-risk cryptography in a parsed Python file."""
 import ast
 
-from harvest.detectors.pyast import Names, argument, mentions
+from harvest.detectors.pyast import Names, argument, dotted, mentions
 
 WEAK, QUANTUM, STRONG = "WEAK NOW", "QUANTUM RISK", "STRONG"
 PASSWORD_WORDS = ("password", "passwd", "passphrase", "pwd")
@@ -61,6 +61,15 @@ AUTHENTICATED_MODES = ("MODE_GCM", "MODE_EAX", "MODE_CCM", "MODE_SIV", "MODE_OCB
 KEY_SIZE_ARGUMENT = {"rsa.generate_private_key": ("key_size", 1), "dsa.generate_private_key": ("key_size", 0),
                      "dh.generate_parameters": ("key_size", 1), "RSA.generate": ("bits", 0), "DSA.generate": ("bits", 0),
                      "rsa.newkeys": ("nbits", 0), "RSAKey.generate": ("bits", 0)}
+CURVE_BITS = {"secp192r1": 192, "secp224r1": 224, "secp256r1": 256, "secp256k1": 256, "secp384r1": 384,
+              "secp521r1": 521, "p192": 192, "p224": 224, "p256": 256, "p384": 384, "p521": 521}
+
+
+def _with_bits(result, bits):
+    """Attach the key/curve size as a tag, for the quantum report to rank and display. Approximate
+    classical-security-level numbers, not a cryptographic guarantee -- good enough to rank urgency."""
+    label, advice, rule, tags = result
+    return label, advice, rule, tags + (f"bits:{bits}",)
 
 
 def matches(name, key):
@@ -129,6 +138,15 @@ def check_call(call, names):
             size = names.value(argument(call, keyword, position))
             if isinstance(size, int) and size < 2048:
                 result = SHORT_KEY
+            if isinstance(size, int):
+                result = _with_bits(result, size)
+        elif key in ("ec.generate_private_key", "ECC.generate"):
+            curve_arg = argument(call, "curve", 0)
+            curve_name = dotted(curve_arg.func).rsplit(".", 1)[-1].lower() if isinstance(curve_arg, ast.Call) else None
+            if curve_name is None and isinstance(names.value(curve_arg), str):
+                curve_name = names.value(curve_arg).lower().replace("-", "")
+            if curve_name in CURVE_BITS:
+                result = _with_bits(result, CURVE_BITS[curve_name])
         results.append(result)
         return results
     return results

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from harvest import __version__, cache, scanner
 from harvest.detectors.util import printable
-from harvest.report import summary, to_json, to_quantum_report, to_sarif
+from harvest.report import summary, to_json, to_quantum_report, to_quantum_sbom, to_sarif
 from harvest.scanner import scan_all, walk
 
 FAIL_LEVELS = {"malware": ("KNOWN MALWARE",), "weak": ("KNOWN MALWARE", "WEAK NOW"),
@@ -74,8 +74,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="harvest", description="Check files for weak cryptography, insecure code and malware. "
                                      "Reads files; never runs them.")
     parser.add_argument("path", nargs="?", default=".", help="file or folder (default: current folder)")
-    parser.add_argument("--format", choices=("text", "json", "sarif", "quantum"), default="text",
-                        help="'quantum' is a standalone migration checklist for quantum-risk cryptography, grouped by algorithm")
+    parser.add_argument("--format", choices=("text", "json", "sarif", "quantum", "quantum-sbom"), default="text",
+                        help="'quantum' is a standalone migration checklist for quantum-risk cryptography, grouped by algorithm; "
+                        "'quantum-sbom' is the same data as a CycloneDX-shaped cryptographic bill of materials")
     parser.add_argument("-o", "--output", help="write the result to this file instead of the screen")
     parser.add_argument("--fail-on", choices=("never", *FAIL_LEVELS), default="never",
                         help="exit with 1 when something at this level or worse is found (for CI)")
@@ -106,7 +107,8 @@ def main(argv=None):
     if sys.stderr.isatty():
         print(file=sys.stderr)
     text = {"text": lambda: render_top(reports, skipped, args.top) if args.top else render_slowest(reports, args.slowest) if args.slowest else render_text(reports, skipped), "json": lambda: to_json(reports, root),
-            "sarif": lambda: to_sarif(reports, root), "quantum": lambda: to_quantum_report(reports, root)}[args.format]()
+            "sarif": lambda: to_sarif(reports, root), "quantum": lambda: to_quantum_report(reports, root),
+            "quantum-sbom": lambda: to_quantum_sbom(reports, root)}[args.format]()
     if args.output:
         try:
             Path(args.output).write_text(text + "\n", encoding="utf-8")
