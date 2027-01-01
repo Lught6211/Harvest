@@ -46,6 +46,48 @@ def to_json(reports, root="."):
     return json.dumps({"tool": "Harvest", "version": __version__, "summary": summary(reports), "files": files}, indent=2)
 
 
+QUANTUM_FAMILY = {"py.rsa": "RSA", "crypto.rsa": "RSA", "cert.rsa-key": "RSA",
+                  "py.ec": "Elliptic curve (ECDH/ECDSA)", "crypto.ec": "Elliptic curve (ECDH/ECDSA)", "cert.ec-key": "Elliptic curve (ECDH/ECDSA)",
+                  "py.dsa": "DSA/ECDSA signature",
+                  "py.dh": "Diffie-Hellman", "crypto.dh": "Diffie-Hellman",
+                  "cert.ed25519": "Ed25519 signature"}
+QUANTUM_REPLACEMENT = {"RSA": "ML-KEM (key exchange) or ML-DSA (signatures)",
+                       "Elliptic curve (ECDH/ECDSA)": "ML-KEM (key exchange) or ML-DSA (signatures)",
+                       "DSA/ECDSA signature": "ML-DSA", "Diffie-Hellman": "ML-KEM", "Ed25519 signature": "ML-DSA"}
+MAX_SPOTS_SHOWN = 20
+
+
+def to_quantum_report(reports, root="."):
+    """A standalone migration checklist: every quantum-risk algorithm found, grouped by family, with where it is
+    and what NIST-standardised post-quantum algorithm to move to. Separate from the malware score on purpose --
+    this is safe today, not an emergency, and is planning material rather than a finding to fix now."""
+    by_family = {}
+    for r in reports:
+        for f in r.findings:
+            if f.label == "QUANTUM RISK":
+                by_family.setdefault(QUANTUM_FAMILY.get(f.rule, f.rule or "Other"), []).append((relative(r.path, root), f.line))
+    total = sum(len(spots) for spots in by_family.values())
+    lines = ["QUANTUM-RISK MIGRATION REPORT", "",
+             "Every algorithm here is safe against today's computers; a future quantum computer could break it.",
+             "Not an emergency -- plan the replacement, starting with anything that must stay secret for years.", ""]
+    if not total:
+        lines.append("No quantum-risk cryptography found.")
+        return "\n".join(lines)
+    for family in sorted(by_family, key=lambda name: -len(by_family[name])):
+        spots = sorted(by_family[family])
+        files = {path for path, _ in spots}
+        lines.append(f"{family} -- {len(spots)} spot(s) in {len(files)} file(s)")
+        lines.append(f"  replace with: {QUANTUM_REPLACEMENT.get(family, 'a post-quantum algorithm')}")
+        for path, line in spots[:MAX_SPOTS_SHOWN]:
+            lines.append(f"    {path}:{line}")
+        if len(spots) > MAX_SPOTS_SHOWN:
+            lines.append(f"    ... and {len(spots) - MAX_SPOTS_SHOWN} more")
+        lines.append("")
+    all_files = {path for spots in by_family.values() for path, _ in spots}
+    lines.append(f"TOTAL: {total} spot(s) across {len(all_files)} file(s), {len(by_family)} algorithm famil{'y' if len(by_family) == 1 else 'ies'}")
+    return "\n".join(lines)
+
+
 def to_sarif(reports, root="."):
     rules, results = {}, []
     for r in reports:
